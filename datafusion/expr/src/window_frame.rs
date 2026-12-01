@@ -414,7 +414,7 @@ fn convert_frame_bound_to_scalar_value(
         ast::WindowFrameUnits::Rows | ast::WindowFrameUnits::Groups => match v {
             ast::Expr::Value(ValueWithSpan {
                 value: ast::Value::Number(value, false),
-                span: _,
+                ..
             }) => Ok(ScalarValue::try_from_string(value, &DataType::UInt64)?),
             ast::Expr::Interval(ast::Interval {
                 value,
@@ -426,7 +426,7 @@ fn convert_frame_bound_to_scalar_value(
                 let value = match *value {
                     ast::Expr::Value(ValueWithSpan {
                         value: ast::Value::SingleQuotedString(item),
-                        span: _,
+                        ..
                     }) => item,
                     e => {
                         return exec_err!("INTERVAL expression cannot be {e:?}");
@@ -443,7 +443,7 @@ fn convert_frame_bound_to_scalar_value(
         ast::WindowFrameUnits::Range => Ok(ScalarValue::Utf8(Some(match v {
             ast::Expr::Value(ValueWithSpan {
                 value: ast::Value::Number(value, false),
-                span: _,
+                ..
             }) => value,
             ast::Expr::Interval(ast::Interval {
                 value,
@@ -453,7 +453,7 @@ fn convert_frame_bound_to_scalar_value(
                 let result = match *value {
                     ast::Expr::Value(ValueWithSpan {
                         value: ast::Value::SingleQuotedString(item),
-                        span: _,
+                        ..
                     }) => item,
                     e => {
                         return exec_err!("INTERVAL expression cannot be {e:?}");

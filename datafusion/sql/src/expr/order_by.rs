@@ -86,7 +86,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             let expr = match expr {
                 SQLExpr::Value(ValueWithSpan {
                     value: Value::Number(v, _),
-                    span: _,
+                    ..
                 }) if literal_to_column => {
                     let field_index = v
                         .parse::<usize>()

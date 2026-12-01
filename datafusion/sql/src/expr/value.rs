@@ -270,11 +270,11 @@ fn interval_literal(interval_value: SQLExpr, negative: bool) -> Result<String> {
     let s = match interval_value {
         SQLExpr::Value(ValueWithSpan {
             value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-            span: _,
+            ..
         }) => s,
         SQLExpr::Value(ValueWithSpan {
             value: Value::Number(ref v, long),
-            span: _,
+            ..
         }) => {
             if long {
                 return not_impl_err!(
