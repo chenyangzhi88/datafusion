@@ -66,6 +66,9 @@ fn cast_struct_column(
 
     if let Some(source_struct) = source_col.as_any().downcast_ref::<StructArray>() {
         let source_fields = source_struct.fields();
+        if source_fields.is_empty() && target_fields.is_empty() {
+            return Ok(Arc::clone(source_col));
+        }
         validate_struct_compatibility(source_fields, target_fields)?;
         let mut fields: Vec<Arc<Field>> = Vec::with_capacity(target_fields.len());
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
@@ -220,6 +223,9 @@ pub fn validate_struct_compatibility(
     source_fields: &[FieldRef],
     target_fields: &[FieldRef],
 ) -> Result<()> {
+    if source_fields.is_empty() && target_fields.is_empty() {
+        return Ok(());
+    }
     let has_overlap = has_one_of_more_common_fields(source_fields, target_fields);
     if !has_overlap {
         return _plan_err!(
