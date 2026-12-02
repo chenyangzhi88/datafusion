@@ -2511,7 +2511,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 for (idx, val) in row.iter().enumerate() {
                     if let SQLExpr::Value(ValueWithSpan {
                         value: Value::Placeholder(name),
-                        span: _,
+                        ..
                     }) = val
                     {
                         let name =

@@ -890,7 +890,7 @@ impl Unparser<'_> {
                     let val = self.scalar_to_sql(val)?;
                     if let ast::Expr::Value(ValueWithSpan {
                         value: ast::Value::Null,
-                        span: _,
+                        ..
                     }) = &val
                     {
                         None
@@ -904,7 +904,7 @@ impl Unparser<'_> {
                     let val = self.scalar_to_sql(val)?;
                     if let ast::Expr::Value(ValueWithSpan {
                         value: ast::Value::Null,
-                        span: _,
+                        ..
                     }) = &val
                     {
                         None

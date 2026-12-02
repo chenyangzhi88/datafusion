@@ -582,7 +582,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 match *time_zone {
                     SQLExpr::Value(ValueWithSpan {
                         value: Value::SingleQuotedString(s),
-                        span: _,
+                        ..
                     }) => DataType::Timestamp(TimeUnit::Nanosecond, Some(s.into())),
                     _ => {
                         return not_impl_err!(
@@ -1167,7 +1167,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                     value:
                                         Value::SingleQuotedString(s)
                                         | Value::DoubleQuotedString(s),
-                                    span: _,
+                                    ..
                                 }) => Ok(Some(GetFieldAccess::NamedStructField {
                                     name: ScalarValue::from(s),
                                 })),
@@ -1221,7 +1221,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 AccessExpr::Dot(expr) => match expr {
                     SQLExpr::Value(ValueWithSpan {
                         value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-                        span: _,
+                        ..
                     }) => Ok(Some(GetFieldAccess::NamedStructField {
                         name: ScalarValue::from(s),
                     })),
