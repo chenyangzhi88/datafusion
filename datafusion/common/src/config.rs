@@ -1622,6 +1622,11 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
     /// with configuration changing whilst queries are executing
     fn cloned(&self) -> Box<dyn ExtensionOptions>;
 
+    /// This extension follows the active invocation into an embedded plan.
+    fn follows_statement_invocation(&self) -> bool {
+        false
+    }
+
     /// Set the given `key`, `value` pair
     fn set(&mut self, key: &str, value: &str) -> Result<()>;
 
@@ -1644,6 +1649,15 @@ impl Extensions {
         assert_ne!(T::PREFIX, "datafusion");
         let e = ExtensionBox(Box::new(extension));
         self.0.insert(T::PREFIX, e);
+    }
+
+    /// Borrow opt-in runtime extensions without replacing child planner settings.
+    pub fn inherit_statement_invocation(&mut self, current: &Self) {
+        for (prefix, extension) in &current.0 {
+            if extension.0.follows_statement_invocation() {
+                self.0.insert(*prefix, extension.clone());
+            }
+        }
     }
 
     /// Retrieves the extension of the given type if any

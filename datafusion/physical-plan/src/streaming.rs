@@ -54,6 +54,11 @@ pub trait PartitionStream: Debug + Send + Sync {
     /// Returns a stream yielding this partitions values
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream;
 
+    /// Read-only metadata issued by this partition's selected physical source.
+    fn scan_metadata(&self) -> Option<&(dyn Any + Send + Sync)> {
+        None
+    }
+
     /// The original physical source accounts for each delivered result batch.
     fn observes_examined_rows(&self) -> bool {
         false
@@ -266,6 +271,13 @@ impl ExecutionPlan for StreamingTableExec {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn explain_metadata(&self) -> Option<&(dyn Any + Send + Sync)> {
+        match self.partitions.as_slice() {
+            [partition] => partition.scan_metadata(),
+            _ => None,
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
