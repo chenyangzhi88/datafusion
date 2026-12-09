@@ -34,7 +34,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::str::FromStr;
-#[cfg(feature = "parquet_encryption")]
 use std::sync::Arc;
 
 /// A macro that wraps a configuration struct and automatically derives
@@ -1403,7 +1402,7 @@ impl ConfigOptions {
             prefix = DATAFUSION_FFI_CONFIG_NAMESPACE;
         }
 
-        let Some(e) = self.extensions.0.get_mut(prefix) else {
+        let Some(e) = self.extensions.entry_mut(prefix) else {
             return _config_err!("Could not find config namespace \"{prefix}\"");
         };
         e.0.set(inner_key, value)
@@ -1636,26 +1635,26 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
 
 /// A type-safe container for [`ConfigExtension`]
 #[derive(Debug, Default, Clone)]
-pub struct Extensions(BTreeMap<&'static str, ExtensionBox>);
+pub struct Extensions(Arc<BTreeMap<&'static str, Arc<ExtensionBox>>>);
 
 impl Extensions {
     /// Create a new, empty [`Extensions`]
     pub fn new() -> Self {
-        Self(BTreeMap::new())
+        Self::default()
     }
 
     /// Registers a [`ConfigExtension`] with this [`ConfigOptions`]
     pub fn insert<T: ConfigExtension>(&mut self, extension: T) {
         assert_ne!(T::PREFIX, "datafusion");
         let e = ExtensionBox(Box::new(extension));
-        self.0.insert(T::PREFIX, e);
+        Arc::make_mut(&mut self.0).insert(T::PREFIX, Arc::new(e));
     }
 
     /// Borrow opt-in runtime extensions without replacing child planner settings.
     pub fn inherit_statement_invocation(&mut self, current: &Self) {
-        for (prefix, extension) in &current.0 {
+        for (prefix, extension) in current.0.iter() {
             if extension.0.follows_statement_invocation() {
-                self.0.insert(*prefix, extension.clone());
+                Arc::make_mut(&mut self.0).insert(*prefix, Arc::clone(extension));
             }
         }
     }
@@ -1667,8 +1666,15 @@ impl Extensions {
 
     /// Retrieves the extension of the given type if any
     pub fn get_mut<T: ConfigExtension>(&mut self) -> Option<&mut T> {
-        let e = self.0.get_mut(T::PREFIX)?;
+        let e = self.entry_mut(T::PREFIX)?;
         e.0.as_any_mut().downcast_mut()
+    }
+
+    fn entry_mut(&mut self, prefix: &str) -> Option<&mut ExtensionBox> {
+        if !self.0.contains_key(prefix) {
+            return None;
+        }
+        Arc::make_mut(&mut self.0).get_mut(prefix).map(Arc::make_mut)
     }
 
     /// Iterates all the config extension entries yielding their prefix and their
@@ -2206,7 +2212,7 @@ impl TableOptions {
             prefix = DATAFUSION_FFI_CONFIG_NAMESPACE;
         }
 
-        let Some(e) = self.extensions.0.get_mut(prefix) else {
+        let Some(e) = self.extensions.entry_mut(prefix) else {
             return _config_err!("Could not find config namespace \"{prefix}\"");
         };
         e.0.set(key, value)

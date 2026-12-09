@@ -134,18 +134,18 @@ pub struct SessionState {
     /// A unique UUID that identifies the session
     session_id: String,
     /// Responsible for analyzing and rewrite a logical plan before optimization
-    analyzer: Analyzer,
+    analyzer: Arc<Analyzer>,
     /// Provides support for customizing the SQL planner, e.g. to add support for custom operators like `->>` or `?`
-    expr_planners: Vec<Arc<dyn ExprPlanner>>,
+    expr_planners: Arc<Vec<Arc<dyn ExprPlanner>>>,
     #[cfg(feature = "sql")]
-    relation_planners: Vec<Arc<dyn RelationPlanner>>,
+    relation_planners: Arc<Vec<Arc<dyn RelationPlanner>>>,
     /// Provides support for customizing the SQL type planning
     #[cfg(feature = "sql")]
     type_planner: Option<Arc<dyn TypePlanner>>,
     /// Responsible for optimizing a logical plan
-    optimizer: Optimizer,
+    optimizer: Arc<Optimizer>,
     /// Responsible for optimizing a physical execution plan
-    physical_optimizers: PhysicalOptimizer,
+    physical_optimizers: Arc<PhysicalOptimizer>,
     /// Responsible for planning `LogicalPlan`s, and `ExecutionPlan`
     query_planner: Arc<dyn QueryPlanner + Send + Sync>,
     /// Collection of catalogs containing schemas and ultimately TableProviders
@@ -161,11 +161,11 @@ pub struct SessionState {
     /// Deserializer registry for extensions.
     serializer_registry: Arc<dyn SerializerRegistry>,
     /// Holds registered external FileFormat implementations
-    file_formats: HashMap<String, Arc<dyn FileFormatFactory>>,
+    file_formats: Arc<HashMap<String, Arc<dyn FileFormatFactory>>>,
     /// Session configuration
     config: SessionConfig,
     /// Table options
-    table_options: TableOptions,
+    table_options: Arc<TableOptions>,
     /// Execution properties
     execution_props: ExecutionProps,
     /// TableProviderFactories for different file formats.
@@ -177,7 +177,7 @@ pub struct SessionState {
     /// formats other than those built into DataFusion
     ///
     /// [`TableProvider`]: crate::catalog::TableProvider
-    table_factories: HashMap<String, Arc<dyn TableProviderFactory>>,
+    table_factories: Arc<HashMap<String, Arc<dyn TableProviderFactory>>>,
     /// Runtime environment
     runtime_env: Arc<RuntimeEnv>,
     /// [FunctionFactory] to support pluggable user defined function handler.
@@ -336,7 +336,7 @@ impl SessionState {
         &mut self,
         analyzer_rule: Arc<dyn AnalyzerRule + Send + Sync>,
     ) -> &Self {
-        self.analyzer.rules.push(analyzer_rule);
+        Arc::make_mut(&mut self.analyzer).rules.push(analyzer_rule);
         self
     }
 
@@ -347,13 +347,13 @@ impl SessionState {
         &mut self,
         optimizer_rule: Arc<dyn OptimizerRule + Send + Sync>,
     ) {
-        self.optimizer.rules.push(optimizer_rule);
+        Arc::make_mut(&mut self.optimizer).rules.push(optimizer_rule);
     }
 
     /// Removes an optimizer rule by name, returning `true` if it existed.
     pub(crate) fn remove_optimizer_rule(&mut self, name: &str) -> bool {
         let original_len = self.optimizer.rules.len();
-        self.optimizer.rules.retain(|r| r.name() != name);
+        Arc::make_mut(&mut self.optimizer).rules.retain(|r| r.name() != name);
         self.optimizer.rules.len() < original_len
     }
 
@@ -386,7 +386,7 @@ impl SessionState {
     pub fn table_factories_mut(
         &mut self,
     ) -> &mut HashMap<String, Arc<dyn TableProviderFactory>> {
-        &mut self.table_factories
+        Arc::make_mut(&mut self.table_factories)
     }
 
     /// Parse an SQL string into an DataFusion specific AST
@@ -595,7 +595,7 @@ impl SessionState {
 
     /// Replace the analyzer while preserving the session's other registries.
     pub fn set_analyzer(&mut self, analyzer: Analyzer) {
-        self.analyzer = analyzer;
+        self.analyzer = Arc::new(analyzer);
     }
 
     /// Returns the [`Optimizer`] for this session
@@ -622,7 +622,7 @@ impl SessionState {
         &mut self,
         planner: Arc<dyn RelationPlanner>,
     ) -> datafusion_common::Result<()> {
-        self.relation_planners.insert(0, planner);
+        Arc::make_mut(&mut self.relation_planners).insert(0, planner);
         Ok(())
     }
 
@@ -831,7 +831,7 @@ impl SessionState {
         &mut self,
         rule: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
     ) {
-        self.physical_optimizers.rules.push(rule);
+        Arc::make_mut(&mut self.physical_optimizers).rules.push(rule);
     }
 
 
@@ -858,13 +858,13 @@ impl SessionState {
 
     /// Returns a mutable reference to [`TableOptions`]
     pub fn table_options_mut(&mut self) -> &mut TableOptions {
-        &mut self.table_options
+        Arc::make_mut(&mut self.table_options)
     }
 
     /// Registers a [`ConfigExtension`] as a table option extension that can be
     /// referenced from SQL statements executed against this context.
     pub fn register_table_options_extension<T: ConfigExtension>(&mut self, extension: T) {
-        self.table_options.extensions.insert(extension)
+        self.table_options_mut().extensions.insert(extension)
     }
 
     /// Adds or updates a [FileFormatFactory] which can be used with COPY TO or
@@ -876,7 +876,7 @@ impl SessionState {
         overwrite: bool,
     ) -> Result<(), DataFusionError> {
         let ext = file_format.get_ext().to_lowercase();
-        match (self.file_formats.entry(ext.clone()), overwrite) {
+        match (Arc::make_mut(&mut self.file_formats).entry(ext.clone()), overwrite) {
             (Entry::Vacant(e), _) => {
                 e.insert(file_format);
             }
@@ -1117,14 +1117,14 @@ impl SessionStateBuilder {
             .with_create_default_catalog_and_schema(create_default_catalog_and_schema);
         Self {
             session_id: None,
-            analyzer: Some(existing.analyzer),
-            expr_planners: Some(existing.expr_planners),
+            analyzer: Some(Arc::unwrap_or_clone(existing.analyzer)),
+            expr_planners: Some(Arc::unwrap_or_clone(existing.expr_planners)),
             #[cfg(feature = "sql")]
-            relation_planners: Some(existing.relation_planners),
+            relation_planners: Some(Arc::unwrap_or_clone(existing.relation_planners)),
             #[cfg(feature = "sql")]
             type_planner: existing.type_planner,
-            optimizer: Some(existing.optimizer),
-            physical_optimizers: Some(existing.physical_optimizers),
+            optimizer: Some(Arc::unwrap_or_clone(existing.optimizer)),
+            physical_optimizers: Some(Arc::unwrap_or_clone(existing.physical_optimizers)),
             query_planner: Some(existing.query_planner),
             catalog_list: Some(existing.catalog_list),
             table_functions: Some(Arc::unwrap_or_clone(existing.table_functions)),
@@ -1134,11 +1134,11 @@ impl SessionStateBuilder {
             ),
             window_functions: Some(existing.window_functions.as_map().values().cloned().collect_vec()),
             serializer_registry: Some(existing.serializer_registry),
-            file_formats: Some(existing.file_formats.into_values().collect_vec()),
+            file_formats: Some(Arc::unwrap_or_clone(existing.file_formats).into_values().collect_vec()),
             config: Some(new_config),
-            table_options: Some(existing.table_options),
+            table_options: Some(Arc::unwrap_or_clone(existing.table_options)),
             execution_props: Some(existing.execution_props),
-            table_factories: Some(existing.table_factories),
+            table_factories: Some(Arc::unwrap_or_clone(existing.table_factories)),
             runtime_env: Some(existing.runtime_env),
             function_factory: existing.function_factory,
             cache_factory: existing.cache_factory,
@@ -1525,14 +1525,14 @@ impl SessionStateBuilder {
 
         let mut state = SessionState {
             session_id: session_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
-            analyzer: analyzer.unwrap_or_default(),
-            expr_planners: expr_planners.unwrap_or_default(),
+            analyzer: Arc::new(analyzer.unwrap_or_default()),
+            expr_planners: Arc::new(expr_planners.unwrap_or_default()),
             #[cfg(feature = "sql")]
-            relation_planners: relation_planners.unwrap_or_default(),
+            relation_planners: Arc::new(relation_planners.unwrap_or_default()),
             #[cfg(feature = "sql")]
             type_planner,
-            optimizer: optimizer.unwrap_or_default(),
-            physical_optimizers: physical_optimizers.unwrap_or_default(),
+            optimizer: Arc::new(optimizer.unwrap_or_default()),
+            physical_optimizers: Arc::new(physical_optimizers.unwrap_or_default()),
             query_planner: query_planner
                 .unwrap_or_else(|| Arc::new(DefaultQueryPlanner {})),
             catalog_list: catalog_list.unwrap_or_else(|| {
@@ -1544,13 +1544,13 @@ impl SessionStateBuilder {
             window_functions: FunctionMap::default(),
             serializer_registry: serializer_registry
                 .unwrap_or_else(|| Arc::new(EmptySerializerRegistry)),
-            file_formats: HashMap::new(),
-            table_options: table_options.unwrap_or_else(|| {
+            file_formats: Arc::default(),
+            table_options: Arc::new(table_options.unwrap_or_else(|| {
                 TableOptions::default_from_session_config(config.options())
-            }),
+            })),
             config,
             execution_props: execution_props.unwrap_or_default(),
-            table_factories: table_factories.unwrap_or_default(),
+            table_factories: Arc::new(table_factories.unwrap_or_default()),
             runtime_env,
             function_factory,
             cache_factory,
@@ -1630,20 +1630,19 @@ impl SessionStateBuilder {
 
         if let Some(analyzer_rules) = analyzer_rules {
             for analyzer_rule in analyzer_rules {
-                state.analyzer.rules.push(analyzer_rule);
+                Arc::make_mut(&mut state.analyzer).rules.push(analyzer_rule);
             }
         }
 
         if let Some(optimizer_rules) = optimizer_rules {
             for optimizer_rule in optimizer_rules {
-                state.optimizer.rules.push(optimizer_rule);
+                Arc::make_mut(&mut state.optimizer).rules.push(optimizer_rule);
             }
         }
 
         if let Some(physical_optimizer_rules) = physical_optimizer_rules {
             for physical_optimizer_rule in physical_optimizer_rules {
-                state
-                    .physical_optimizers
+                Arc::make_mut(&mut state.physical_optimizers)
                     .rules
                     .push(physical_optimizer_rule);
             }
@@ -2093,19 +2092,19 @@ impl FunctionRegistry for SessionState {
         &mut self,
         rewrite: Arc<dyn FunctionRewrite + Send + Sync>,
     ) -> datafusion_common::Result<()> {
-        self.analyzer.add_function_rewrite(rewrite);
+        Arc::make_mut(&mut self.analyzer).add_function_rewrite(rewrite);
         Ok(())
     }
 
     fn expr_planners(&self) -> Vec<Arc<dyn ExprPlanner>> {
-        self.expr_planners.clone()
+        self.expr_planners.as_ref().clone()
     }
 
     fn register_expr_planner(
         &mut self,
         expr_planner: Arc<dyn ExprPlanner>,
     ) -> datafusion_common::Result<()> {
-        self.expr_planners.push(expr_planner);
+        Arc::make_mut(&mut self.expr_planners).push(expr_planner);
         Ok(())
     }
 

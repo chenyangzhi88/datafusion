@@ -171,8 +171,13 @@ impl SessionConfig {
     /// Borrow the exact immutable configuration of this actual execution.
     /// Opaque ConfigExtension values are neither cloned nor shared differently.
     pub fn with_config_options(mut self, options: Arc<ConfigOptions>) -> Self {
-        self.options = options;
+        self.set_config_options(options);
         self
+    }
+
+    /// Replace the shared configuration options for this session.
+    pub fn set_config_options(&mut self, options: Arc<ConfigOptions>) {
+        self.options = options;
     }
 
     /// Return a mutable handle to the configuration options.
