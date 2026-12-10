@@ -270,6 +270,28 @@ where
         // Ensure lengths are equivalent
         assert_eq!(values.len(), self.hashes_buffer.len());
 
+        if values.null_count() == 0 && values.data_buffers().is_empty() {
+            for (i, (&view, &hash)) in input_views.iter().zip(&self.hashes_buffer).enumerate() {
+                let payload = if let Some(entry) =
+                    self.map.find(hash, |entry| entry.hash == hash && entry.view == view)
+                {
+                    entry.payload
+                } else {
+                    let payload = make_payload_fn(Some(values.value(i).as_ref()));
+                    self.views.push(view);
+                    self.nulls.append_non_null();
+                    self.map.insert_accounted(
+                        Entry { view, hash, payload },
+                        |entry| entry.hash,
+                        &mut self.map_size,
+                    );
+                    payload
+                };
+                observe_payload_fn(payload);
+            }
+            return;
+        }
+
         for i in 0..values.len() {
             let view_u128 = input_views[i];
             let hash = self.hashes_buffer[i];

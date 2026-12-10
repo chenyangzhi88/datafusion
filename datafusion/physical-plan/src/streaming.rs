@@ -34,7 +34,7 @@ use crate::stream::RecordBatchStreamAdapter;
 use crate::{ExecutionPlan, Partitioning, SendableRecordBatchStream};
 
 use arrow::datatypes::{Schema, SchemaRef};
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, Statistics, internal_err, plan_err};
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::{EquivalenceProperties, LexOrdering};
 
@@ -56,6 +56,11 @@ pub trait PartitionStream: Debug + Send + Sync {
 
     /// Read-only metadata issued by this partition's selected physical source.
     fn scan_metadata(&self) -> Option<&(dyn Any + Send + Sync)> {
+        None
+    }
+
+    /// Estimates for this partition in the source schema.
+    fn partition_statistics(&self) -> Option<Statistics> {
         None
     }
 
@@ -282,6 +287,36 @@ impl ExecutionPlan for StreamingTableExec {
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
+        let unknown = || Statistics::new_unknown(&self.projected_schema);
+        let statistics = |source: &dyn PartitionStream| {
+            source.partition_statistics().map(|stats| {
+                let stats = stats.project(self.projection.as_ref());
+                match self.limit {
+                    Some(limit) => stats.with_fetch(Some(limit), 0, 1),
+                    None => Ok(stats),
+                }
+            }).transpose()
+        };
+        if let Some(index) = partition {
+            let Some(source) = self.partitions.get(index) else {
+                return internal_err!("Invalid streaming table partition: {index}");
+            };
+            return Ok(statistics(source.as_ref())?.unwrap_or_else(unknown));
+        }
+        let mut combined: Option<Statistics> = None;
+        for source in &self.partitions {
+            let Some(stats) = statistics(source.as_ref())? else {
+                return Ok(unknown());
+            };
+            combined = Some(match combined {
+                Some(previous) => previous.try_merge(&stats)?,
+                None => stats,
+            });
+        }
+        Ok(combined.unwrap_or_else(unknown))
     }
 
     fn fetch(&self) -> Option<usize> {

@@ -166,8 +166,12 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
 
             Nulls::None => {
                 self.nulls.append_n(rows.len(), false);
-                for &row in rows {
-                    self.do_append_val_inner(arr, row);
+                if arr.data_buffers().is_empty() {
+                    self.views.extend(rows.iter().map(|&row| arr.views()[row]));
+                } else {
+                    for &row in rows {
+                        self.do_append_val_inner(arr, row);
+                    }
                 }
             }
 
@@ -183,24 +187,17 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
     where
         B: ByteViewType,
     {
-        let value: &[u8] = array.value(row).as_ref();
-
-        let value_len = value.len();
-        let view = if value_len <= 12 {
-            make_view(value, 0, 0)
+        let input_view = array.views()[row];
+        let view = if input_view as u32 <= 12 {
+            input_view
         } else {
-            // Ensure big enough block to hold the value firstly
-            self.ensure_in_progress_big_enough(value_len);
-
-            // Append value
+            let value: &[u8] = array.value(row).as_ref();
+            self.ensure_in_progress_big_enough(value.len());
             let buffer_index = self.completed.len();
             let offset = self.in_progress.len();
             self.in_progress.extend_from_slice(value);
-
             make_view(value, buffer_index as u32, offset as u32)
         };
-
-        // Append view
         self.views.push(view);
     }
 
