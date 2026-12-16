@@ -770,8 +770,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 purge: _,
                 temporary: _,
                 table: _,
+                alter_options,
                 concurrently,
             } => {
+                if !alter_options.is_empty() {
+                    return not_impl_err!("DROP INDEX options are not supported");
+                }
                 if concurrently {
                     return not_impl_err!("Concurrent DROP is not supported");
                 }
@@ -1038,6 +1042,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 overwrite,
                 source,
                 partitioned,
+                partition_before_columns: _,
                 after_columns,
                 table,
                 on,
@@ -1146,17 +1151,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 or,
                 limit,
                 update_token: _,
+                low_priority,
                 postgres_target_inheritance,
                 output,
                 order_by,
                 optimizer_hints,
             }) => {
-                if postgres_target_inheritance != ast::PostgresTargetInheritance::Default
+                if low_priority
+                    || postgres_target_inheritance != ast::PostgresTargetInheritance::Default
                     || output.is_some()
                     || !order_by.is_empty()
                 {
                     return not_impl_err!(
-                        "UPDATE inheritance modifiers, OUTPUT or ORDER BY are not supported"
+                        "UPDATE LOW_PRIORITY, inheritance modifiers, OUTPUT or ORDER BY are not supported"
                     );
                 }
                 let from_clauses =
@@ -1338,11 +1345,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     return not_impl_err!("COMMIT {modifier} not supported");
                 };
                 let chain = match completion {
-                    ast::TransactionCompletion::Chain => true,
+                    ast::TransactionCompletion::Chain
+                    | ast::TransactionCompletion::ChainNoRelease => true,
                     ast::TransactionCompletion::Default
                     | ast::TransactionCompletion::NoChain
+                    | ast::TransactionCompletion::NoChainNoRelease
                     | ast::TransactionCompletion::NoRelease => false,
-                    ast::TransactionCompletion::Release => {
+                    ast::TransactionCompletion::Release
+                    | ast::TransactionCompletion::NoChainRelease => {
                         return not_impl_err!("Transaction RELEASE is not supported");
                     }
                 };
@@ -1360,11 +1370,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     plan_err!("Savepoints not supported")?;
                 }
                 let chain = match completion {
-                    ast::TransactionCompletion::Chain => true,
+                    ast::TransactionCompletion::Chain
+                    | ast::TransactionCompletion::ChainNoRelease => true,
                     ast::TransactionCompletion::Default
                     | ast::TransactionCompletion::NoChain
+                    | ast::TransactionCompletion::NoChainNoRelease
                     | ast::TransactionCompletion::NoRelease => false,
-                    ast::TransactionCompletion::Release => {
+                    ast::TransactionCompletion::Release
+                    | ast::TransactionCompletion::NoChainRelease => {
                         return not_impl_err!("Transaction RELEASE is not supported");
                     }
                 };
