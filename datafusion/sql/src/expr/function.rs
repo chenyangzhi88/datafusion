@@ -187,6 +187,11 @@ impl FunctionArgs {
                         "Calling {name}: SEPARATOR not supported in function arguments: {sep}"
                     );
                 }
+                FunctionArgumentClause::MySqlWeight { .. } => {
+                    return not_impl_err!(
+                        "Calling {name}: weight clauses require dialect-specific binding"
+                    );
+                }
                 FunctionArgumentClause::UsingCharacterSet(charset) => {
                     return not_impl_err!(
                         "Calling {name}: USING character set not supported: {charset}"
