@@ -630,13 +630,17 @@ fn estimate_inner_join_cardinality(
     // of the two inputs and normalizing it by the selectivity factor.
     let left_num_rows = left_stats.num_rows.get_value()?;
     let right_num_rows = right_stats.num_rows.get_value()?;
+    // A join chain can overflow the intermediate product even when the
+    // normalized cardinality fits. An unrepresentable estimate is unknown.
+    let normalized = |distinct: usize| {
+        usize::try_from(
+            (*left_num_rows as u128 * *right_num_rows as u128) / distinct as u128,
+        )
+        .ok()
+    };
     match join_selectivity {
-        Precision::Exact(value) if value > 0 => {
-            Some(Precision::Exact((left_num_rows * right_num_rows) / value))
-        }
-        Precision::Inexact(value) if value > 0 => {
-            Some(Precision::Inexact((left_num_rows * right_num_rows) / value))
-        }
+        Precision::Exact(value) if value > 0 => normalized(value).map(Precision::Exact),
+        Precision::Inexact(value) if value > 0 => normalized(value).map(Precision::Inexact),
         // Since we don't have any information about the selectivity (which is derived
         // from the number of distinct rows information) we can give up here for now.
         // And let other passes handle this (otherwise we would need to produce an
