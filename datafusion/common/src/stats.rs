@@ -458,10 +458,14 @@ impl Statistics {
                 num_rows: Precision::Inexact(nr),
                 ..
             } => {
-                // Here, the inexact case gives us an upper bound on the number of rows.
                 if nr <= skip {
-                    // All input data will be skipped:
-                    Precision::Exact(0)
+                    // A cardinality estimate can round down to zero even for
+                    // a nonempty join. Only a proven bound can fold COUNT(*).
+                    if fetch == Some(0) || matches!(num_rows_before, Precision::Exact(_)) {
+                        Precision::Exact(0)
+                    } else {
+                        Precision::Inexact(0)
+                    }
                 } else if nr <= fetch_val && skip == 0 {
                     // If the input does not reach the `fetch` globally, and `skip`
                     // is zero (meaning the input and output are identical), return
