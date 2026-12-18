@@ -33,7 +33,7 @@ use datafusion_common::{
     internal_datafusion_err, internal_err,
 };
 use datafusion_expr::ColumnarValue;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexSet;
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::{any::Any, sync::Arc};
@@ -48,7 +48,6 @@ use std::fmt::{Debug, Formatter};
 
 pub(super) type WhenThen = (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>);
 
-#[derive(Debug, Hash, PartialEq, Eq)]
 enum EvalMethod {
     /// CASE WHEN condition THEN result
     ///      [WHEN ...]
@@ -88,33 +87,9 @@ enum EvalMethod {
     WithExprScalarLookupTable(LiteralLookupTable),
 }
 
-/// Implementing hash so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`Hash`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So implementing empty hash is still valid as the data is derived from `PhysicalExpr` s which are already hashed
-impl Hash for LiteralLookupTable {
-    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
-}
-
-/// Implementing Equal so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`PartialEq`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So we always return true as the data is derived from `PhysicalExpr` s which are already compared
-impl PartialEq for LiteralLookupTable {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for LiteralLookupTable {}
-
 /// The body of a CASE expression which consists of an optional base expression, the "when/then"
 /// branches and an optional "else" branch.
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct CaseBody {
     /// Optional base expression that can be compared to literal values in the "when" expressions
     expr: Option<Arc<dyn PhysicalExpr>>,
@@ -150,34 +125,79 @@ impl CaseBody {
             collect_column_indices(e);
         }
 
-        // Construct a mapping from the original column index to the projected column index.
-        let column_index_map = used_column_indices
+        // First-use order is the local column numbering. A projection that only
+        // removes trailing columns needs no expression rewrites.
+        let body = if used_column_indices
             .iter()
-            .enumerate()
-            .map(|(projected, original)| (*original, projected))
-            .collect::<IndexMap<usize, usize>>();
+            .copied()
+            .eq(0..used_column_indices.len())
+        {
+            self.clone()
+        } else {
+            self.remap_columns(&used_column_indices)?
+        };
+        Ok(ProjectedCaseBody {
+            projection: used_column_indices.into_iter().collect(),
+            body,
+        })
+    }
 
-        // Construct the projected body by rewriting each expression from the original body
-        // using the column index mapping.
+    fn remap_columns(&self, columns: &IndexSet<usize>) -> Result<Self> {
+        let index = |original: usize| {
+            columns
+                .get_index_of(&original)
+                .expect("collected CASE column")
+        };
         let project = |expr: &Arc<dyn PhysicalExpr>| -> Result<Arc<dyn PhysicalExpr>> {
             Arc::clone(expr)
                 .transform_down(|e| {
                     if let Some(column) = e.as_any().downcast_ref::<Column>() {
                         let original = column.index();
-                        let projected = *column_index_map.get(&original).unwrap();
+                        let projected = index(original);
                         if projected != original {
                             return Ok(Transformed::yes(Arc::new(Column::new(
                                 column.name(),
                                 projected,
                             ))));
                         }
+                    } else if let Some(case) = e.as_any().downcast_ref::<CaseExpr>() {
+                        // Rebuilding a CASE via with_new_children would project its
+                        // entire subtree again. Renumbering is injective, so the
+                        // nested projection still yields exactly the same local
+                        // batch. Compose its indices and reuse its local body.
+                        let remap = |p: &ProjectedCaseBody| ProjectedCaseBody {
+                            projection: p.projection.iter().copied().map(index).collect(),
+                            body: p.body.clone(),
+                        };
+                        let eval_method = match &case.eval_method {
+                            EvalMethod::WithExpression(p) => {
+                                EvalMethod::WithExpression(remap(p))
+                            }
+                            EvalMethod::NoExpression(p) => {
+                                EvalMethod::NoExpression(remap(p))
+                            }
+                            EvalMethod::ExpressionOrExpression(p) => {
+                                EvalMethod::ExpressionOrExpression(remap(p))
+                            }
+                            // These specializations do not call project().
+                            _ => return Ok(Transformed::no(e)),
+                        };
+                        let remapped = CaseExpr {
+                            body: case.body.remap_columns(columns)?,
+                            eval_method,
+                        };
+                        return Ok(Transformed::new(
+                            Arc::new(remapped),
+                            true,
+                            TreeNodeRecursion::Jump,
+                        ));
                     }
                     Ok(Transformed::no(e))
                 })
                 .map(|t| t.data)
         };
 
-        let projected_body = CaseBody {
+        Ok(CaseBody {
             expr: self.expr.as_ref().map(project).transpose()?,
             when_then_expr: self
                 .when_then_expr
@@ -185,18 +205,6 @@ impl CaseBody {
                 .map(|(e, t)| Ok((project(e)?, project(t)?)))
                 .collect::<Result<Vec<_>>>()?,
             else_expr: self.else_expr.as_ref().map(project).transpose()?,
-        };
-
-        // Construct the projection vector
-        let projection = column_index_map
-            .iter()
-            .sorted_by_key(|(_, v)| **v)
-            .map(|(k, _)| *k)
-            .collect::<Vec<_>>();
-
-        Ok(ProjectedCaseBody {
-            projection,
-            body: projected_body,
         })
     }
 }
@@ -228,7 +236,6 @@ impl CaseBody {
 ///
 /// The projection vector and the rewritten expression (which only differs from the original in
 /// column reference indices) are held in a `ProjectedCaseBody`.
-#[derive(Debug, Hash, PartialEq, Eq)]
 struct ProjectedCaseBody {
     projection: Vec<usize>,
     body: CaseBody,
@@ -251,13 +258,36 @@ struct ProjectedCaseBody {
 ///     [WHEN ...]
 ///     [ELSE result]
 /// END
-#[derive(Debug, Hash, PartialEq, Eq)]
 pub struct CaseExpr {
     /// The case expression body
     body: CaseBody,
     /// Evaluation method to use
     eval_method: EvalMethod,
 }
+
+// The evaluation method is derived entirely from the body. Traversing its
+// projection as well would visit every nested CASE twice at each level.
+impl Debug for CaseExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaseExpr")
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+impl Hash for CaseExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.body.hash(state);
+    }
+}
+
+impl PartialEq for CaseExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.body == other.body
+    }
+}
+
+impl Eq for CaseExpr {}
 
 impl std::fmt::Display for CaseExpr {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
@@ -1230,6 +1260,14 @@ impl PhysicalExpr for CaseExpr {
                 // if the 'then' expression is ever reachable in the situation where
                 // it would evaluate to null.
 
+                // Nullability is a planning question. A volatile WHEN can have
+                // side effects, and a single observation cannot prove it false.
+                match w.exists(|node| Ok(node.is_volatile_node())) {
+                    Ok(true) => return Some(Ok(())),
+                    Err(e) => return Some(Err(e)),
+                    Ok(false) => {}
+                }
+
                 // Replace the `then` expression with `NULL` in the `when` expression
                 let with_null = match replace_with_null(w, t.as_ref(), input_schema) {
                     Err(e) => return Some(Err(e)),
@@ -1435,6 +1473,101 @@ mod tests {
     use datafusion_expr_common::operator::Operator;
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use half::f16;
+
+    #[test]
+    fn deeply_nested_case_projection_and_identity() -> Result<()> {
+        use std::hash::{DefaultHasher, Hasher};
+
+        // The outer projection must renumber both columns. The inner CASEs
+        // alternate first-use order, so the local projections must compose.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "unused",
+                Arc::new(Int32Array::from(vec![99, 99])) as ArrayRef,
+            ),
+            (
+                "a",
+                Arc::new(BooleanArray::from(vec![false, false])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![false, true])) as ArrayRef,
+            ),
+            (
+                "fallback",
+                Arc::new(Int32Array::from(vec![17, 18])) as ArrayRef,
+            ),
+        ])?;
+        let build = |leaf: &str| -> Result<Arc<dyn PhysicalExpr>> {
+            let mut expr = col(leaf, &batch.schema())?;
+            for i in 0..50 {
+                let flag = if i % 2 == 0 { "a" } else { "b" };
+                expr = case(
+                    Some(col(flag, &batch.schema())?),
+                    vec![(lit(true), lit(i))],
+                    Some(expr),
+                )?;
+            }
+            Ok(expr)
+        };
+        let left = build("fallback")?;
+        let right = build("fallback")?;
+        let hash = |expr: &Arc<dyn PhysicalExpr>| {
+            let mut hasher = DefaultHasher::new();
+            expr.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(format!("{left:?}").matches("CaseExpr {").count(), 50);
+        assert_eq!(hash(&left), hash(&right));
+        assert_eq!(left.as_ref(), right.as_ref());
+        assert_ne!(left.as_ref(), build("unused")?.as_ref());
+        let output = left.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_int32_array(&output)?, &Int32Array::from(vec![17, 49]));
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_does_not_evaluate_a_nested_volatile_when() -> Result<()> {
+        use datafusion_expr::{Volatility, create_udf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let udf = create_udf(
+            "count_when",
+            vec![DataType::Boolean],
+            DataType::Boolean,
+            Volatility::Volatile,
+            Arc::new(move |args| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(args[0].clone())
+            }),
+        );
+        let schema = Schema::empty();
+        let volatile = Arc::new(crate::ScalarFunctionExpr::try_new(
+            Arc::new(udf),
+            vec![lit(false)],
+            &schema,
+            Arc::default(),
+        )?);
+        let when = binary(volatile, Operator::Eq, lit(true), &schema)?;
+        let expr = case(
+            None,
+            vec![(when, lit(ScalarValue::Int32(None)))],
+            Some(lit(7)),
+        )?;
+        assert!(expr.nullable(&schema)?);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(schema),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )?;
+        let output = expr.evaluate(&batch)?.into_array(1)?;
+        assert_eq!(as_int32_array(&output)?.value(0), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
 
     #[test]
     fn case_with_expr() -> Result<()> {
@@ -2279,7 +2412,7 @@ mod tests {
             make_lit_i32(250),
         ));
         let expr = CaseExpr::try_new(None, vec![(predicate, make_col("c2", 1))], None)?;
-        assert_eq!(expr.eval_method, EvalMethod::InfallibleExprOrNull);
+        assert!(matches!(expr.eval_method, EvalMethod::InfallibleExprOrNull));
         match expr.evaluate(&batch)? {
             ColumnarValue::Array(array) => {
                 assert_eq!(1000, array.len());
