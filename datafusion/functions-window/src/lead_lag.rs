@@ -253,9 +253,17 @@ impl WindowUDFImpl for WindowShift {
     ///
     /// For more details see: <https://github.com/apache/datafusion/issues/12717>
     fn expressions(&self, expr_args: ExpressionArgs) -> Vec<Arc<dyn PhysicalExpr>> {
-        parse_expr(expr_args.input_exprs(), expr_args.input_fields())
+        let inputs = expr_args.input_exprs();
+        let mut expressions = parse_expr(inputs, expr_args.input_fields())
             .into_iter()
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        // A nonconstant default belongs to the current row, not the shifted row.
+        if let Some(default) = inputs.get(2)
+            && !default.as_any().is::<expressions::Literal>()
+        {
+            expressions.push(Arc::clone(default));
+        }
+        expressions
     }
 
     fn partition_evaluator(
@@ -359,9 +367,8 @@ fn parse_expr(
         return Ok(expr);
     }
 
-    let default_value = get_scalar_value_from_args(input_exprs, 2)?;
-    default_value.map_or(Ok(expr), |value| {
-        ScalarValue::try_from(&value.data_type())
+    input_fields.get(2).map_or(Ok(expr), |field| {
+        ScalarValue::try_from(field.data_type())
             .map(|v| Arc::new(expressions::Literal::new(v)) as Arc<dyn PhysicalExpr>)
     })
 }
@@ -397,7 +404,10 @@ fn parse_default_value(
     input_types: &[FieldRef],
 ) -> Result<ScalarValue> {
     let expr_field = parse_expr_field(input_types)?;
-    let unparsed = get_scalar_value_from_args(input_exprs, 2)?;
+    let unparsed = input_exprs
+        .get(2)
+        .and_then(|expr| expr.as_any().downcast_ref::<expressions::Literal>())
+        .map(|literal| literal.value().clone());
 
     unparsed
         .filter(|v| !v.data_type().is_null())
@@ -427,6 +437,7 @@ fn evaluate_all_with_ignore_null(
     offset: i64,
     default_value: &ScalarValue,
     is_lag: bool,
+    defaults: Option<&ArrayRef>,
 ) -> Result<ArrayRef, DataFusionError> {
     let valid_indices: Vec<usize> =
         array.nulls().unwrap().valid_indices().collect::<Vec<_>>();
@@ -464,7 +475,10 @@ fn evaluate_all_with_ignore_null(
 
             match result_index {
                 Some(index) => ScalarValue::try_from_array(array, index),
-                None => Ok(default_value.clone()),
+                None => defaults.map_or_else(
+                    || Ok(default_value.clone()),
+                    |values| ScalarValue::try_from_array(values, id),
+                ),
             }
         })
         .collect();
@@ -477,6 +491,7 @@ fn shift_with_default_value(
     array: &ArrayRef,
     offset: i64,
     default_value: &ScalarValue,
+    defaults: Option<&ArrayRef>,
 ) -> Result<ArrayRef> {
     use datafusion_common::arrow::compute::concat;
 
@@ -484,7 +499,9 @@ fn shift_with_default_value(
     if offset == 0 {
         Ok(Arc::clone(array))
     } else if offset == i64::MIN || offset.abs() >= value_len {
-        default_value.to_array_of_size(value_len as usize)
+        defaults
+            .cloned()
+            .map_or_else(|| default_value.to_array_of_size(array.len()), Ok)
     } else {
         let slice_offset = (-offset).clamp(0, value_len) as usize;
         let length = array.len() - offset.unsigned_abs() as usize;
@@ -492,7 +509,10 @@ fn shift_with_default_value(
 
         // Generate array with remaining `null` items
         let nulls = offset.unsigned_abs() as usize;
-        let default_values = default_value.to_array_of_size(nulls)?;
+        let default_values = match defaults {
+            Some(values) => values.slice(if offset > 0 { 0 } else { length }, nulls),
+            None => default_value.to_array_of_size(nulls)?,
+        };
 
         // Concatenate both arrays, add nulls after if shift > 0 else before
         if offset > 0 {
@@ -643,6 +663,13 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         #[expect(clippy::unnecessary_unwrap)]
         if !(idx.is_none() || (self.ignore_nulls && array.is_null(idx.unwrap()))) {
             ScalarValue::try_from_array(array, idx.unwrap())
+        } else if let Some(defaults) = values.get(1) {
+            let current = if self.is_lag() {
+                range.end - 1
+            } else {
+                range.start
+            };
+            ScalarValue::try_from_array(defaults, current)?.cast_to(array.data_type())
         } else {
             Ok(self.default_value.clone())
         }
@@ -653,16 +680,25 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         values: &[ArrayRef],
         _num_rows: usize,
     ) -> Result<ArrayRef> {
-        // LEAD, LAG window functions take single column, values will have size 1
         let value = &values[0];
-        if !self.ignore_nulls {
-            shift_with_default_value(value, self.shift_offset, &self.default_value)
+        let defaults = values
+            .get(1)
+            .map(|array| arrow::compute::cast(array, value.data_type()))
+            .transpose()?;
+        if !self.ignore_nulls || value.null_count() == 0 {
+            shift_with_default_value(
+                value,
+                self.shift_offset,
+                &self.default_value,
+                defaults.as_ref(),
+            )
         } else {
             evaluate_all_with_ignore_null(
                 value,
                 self.shift_offset,
                 &self.default_value,
                 self.is_lag(),
+                defaults.as_ref(),
             )
         }
     }
