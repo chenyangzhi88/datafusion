@@ -360,7 +360,7 @@ impl DefaultPhysicalPlanner {
         &self,
         logical_schema: &DFSchemaRef,
         physical_plan: &Arc<dyn ExecutionPlan>,
-        context: &str,
+        context: std::fmt::Arguments<'_>,
     ) -> Result<()> {
         if !logical_schema.matches_arrow_schema(&physical_plan.schema()) {
             return plan_err!(
@@ -574,8 +574,11 @@ impl DefaultPhysicalPlanner {
                             );
                         }
                     };
-                    let context = format!("Extension planner for table scan {}", scan.table_name);
-                    self.ensure_schema_matches(projected_schema, &plan, &context)?;
+                    self.ensure_schema_matches(
+                        projected_schema,
+                        &plan,
+                        format_args!("Extension planner for table scan {}", scan.table_name),
+                    )?;
                     plan
                 }
             }
@@ -1666,8 +1669,13 @@ impl DefaultPhysicalPlanner {
                     ),
                 }?;
 
-                let context = format!("Extension planner for {node:?}");
-                self.ensure_schema_matches(node.schema(), &plan, &context)?;
+                // Debug rendering can traverse the entire input tree, including
+                // unbounded literal payloads. Render only on a schema mismatch.
+                self.ensure_schema_matches(
+                    node.schema(),
+                    &plan,
+                    format_args!("Extension planner for {node:?}"),
+                )?;
                 plan
             }
 

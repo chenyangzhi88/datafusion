@@ -3791,6 +3791,11 @@ fn calc_func_dependencies_for_project(
     exprs: &[Expr],
     input: &LogicalPlan,
 ) -> Result<FunctionalDependencies> {
+    // A projection cannot acquire a functional dependency from an
+    // input that has none. Do not stringify its (possibly large) literals.
+    if input.schema().functional_dependencies().is_empty() {
+        return Ok(FunctionalDependencies::empty());
+    }
     let input_fields = input.schema().field_names();
     // Calculate expression indices (if present) in the input schema.
     let proj_indices = exprs

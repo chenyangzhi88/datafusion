@@ -2855,6 +2855,14 @@ struct SchemaDisplay<'a>(&'a Expr);
 impl Display for SchemaDisplay<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.0 {
+            // Formatting a binary payload as decimal CSV for every parent
+            // Field makes type inference proportional to the expanded SQL
+            // text. Bound only the inferred name, leaving Display, Debug,
+            // scalar arguments and literal equality untouched.
+            Expr::Literal(ScalarValue::Binary(Some(bytes)), _) if bytes.len() > 4096 => {
+                let fingerprint = datafusion_common::hash_utils::binary_literal_fingerprint(bytes);
+                write!(f, "Binary[{}:{fingerprint:032x}]", bytes.len())
+            }
             // The same as Display
             // TODO: remove the next line after `Expr::Wildcard` is removed
             #[expect(deprecated)]
