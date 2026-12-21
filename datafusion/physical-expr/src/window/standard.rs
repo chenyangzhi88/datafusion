@@ -27,11 +27,12 @@ use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
 
 use arrow::array::{ArrayRef, new_empty_array};
+use arrow::compute::kernels::sort::SortColumn;
 use arrow::datatypes::FieldRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_common::{Result, ScalarValue};
-use datafusion_expr::WindowFrame;
+use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
 use datafusion_expr::window_state::{WindowAggState, WindowFrameContext};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
@@ -80,6 +81,41 @@ impl StandardWindowExpr {
                 eq_properties,
                 fn_res_ordering,
                 &self.partition_by,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn has_finite_range_frame_bounds(&self) -> bool {
+        if self.order_by.is_empty() || self.window_frame.units != WindowFrameUnits::Range {
+            return false;
+        }
+        let has_offset = |bound: &WindowFrameBound| match bound {
+            WindowFrameBound::Preceding(value) | WindowFrameBound::Following(value) => {
+                !value.is_null()
+            }
+            WindowFrameBound::CurrentRow => false,
+        };
+        has_offset(&self.window_frame.start_bound)
+            || has_offset(&self.window_frame.end_bound)
+    }
+
+    fn validate_range_frame_bounds(
+        &self,
+        columns: &[SortColumn],
+        num_rows: usize,
+    ) -> Result<()> {
+        let sort_options = self.order_by.iter().map(|o| o.options).collect();
+        let order_bys: Vec<ArrayRef> = columns.iter().map(|s| Arc::clone(&s.values)).collect();
+        let mut window_frame_ctx =
+            WindowFrameContext::new(Arc::clone(&self.window_frame), sort_options);
+        let mut last_range = Range { start: 0, end: 0 };
+        for idx in 0..num_rows {
+            last_range = window_frame_ctx.calculate_range(
+                &order_bys,
+                &last_range,
+                num_rows,
+                idx,
             )?;
         }
         Ok(())
@@ -143,9 +179,16 @@ impl WindowExpr for StandardWindowExpr {
             ScalarValue::iter_to_array(row_wise_results)
         } else if evaluator.include_rank() {
             let columns = self.order_by_columns(batch)?;
+            if self.has_finite_range_frame_bounds() {
+                self.validate_range_frame_bounds(&columns, num_rows)?;
+            }
             let sort_partition_points = evaluate_partition_ranges(num_rows, &columns)?;
             evaluator.evaluate_all_with_rank(num_rows, &sort_partition_points)
         } else {
+            if self.has_finite_range_frame_bounds() {
+                let columns = self.order_by_columns(batch)?;
+                self.validate_range_frame_bounds(&columns, num_rows)?;
+            }
             let values = self.evaluate_args(batch)?;
             evaluator.evaluate_all(&values, num_rows)
         }
@@ -185,7 +228,12 @@ impl WindowExpr for StandardWindowExpr {
 
             let batch_ref = &partition_batch_state.record_batch;
             let mut values = self.evaluate_args(batch_ref)?;
-            let order_bys = if evaluator.uses_window_frame() || evaluator.include_rank() {
+            let has_finite_range = !evaluator.uses_window_frame()
+                && self.has_finite_range_frame_bounds();
+            let order_bys = if evaluator.uses_window_frame()
+                || evaluator.include_rank()
+                || has_finite_range
+            {
                 get_orderby_values(self.order_by_columns(batch_ref)?)
             } else {
                 vec![]
@@ -203,7 +251,19 @@ impl WindowExpr for StandardWindowExpr {
             } else {
                 evaluator.is_causal()
             };
+            let mut validation_ctx = has_finite_range.then(|| {
+                (
+                    WindowFrameContext::new(
+                        Arc::clone(&self.window_frame),
+                        sort_options.clone(),
+                    ),
+                    Range { start: 0, end: 0 },
+                )
+            });
             for idx in state.last_calculated_index..num_rows {
+                if let Some((ctx, range)) = &mut validation_ctx {
+                    *range = ctx.calculate_range(order_bys_ref, range, num_rows, idx)?;
+                }
                 let frame_range = if evaluator.uses_window_frame() {
                     state
                         .window_frame_ctx

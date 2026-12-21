@@ -404,20 +404,29 @@ impl Accumulator for SlidingMaxAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for idx in 0..values[0].len() {
             let val = ScalarValue::try_from_array(&values[0], idx)?;
-            self.moving_max.push(val);
+            if !val.is_null() {
+                self.moving_max.push(val);
+            }
         }
         if let Some(res) = self.moving_max.max() {
             self.max = res.clone();
+        } else if !self.max.is_null() {
+            self.max = ScalarValue::try_from(&self.max.data_type())?;
         }
         Ok(())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for _idx in 0..values[0].len() {
-            (self.moving_max).pop();
+        for idx in 0..values[0].len() {
+            let val = ScalarValue::try_from_array(&values[0], idx)?;
+            if !val.is_null() {
+                (self.moving_max).pop();
+            }
         }
         if let Some(res) = self.moving_max.max() {
             self.max = res.clone();
+        } else if !self.max.is_null() {
+            self.max = ScalarValue::try_from(&self.max.data_type())?;
         }
         Ok(())
     }
@@ -701,6 +710,8 @@ impl Accumulator for SlidingMinAccumulator {
         }
         if let Some(res) = self.moving_min.min() {
             self.min = res.clone();
+        } else if !self.min.is_null() {
+            self.min = ScalarValue::try_from(&self.min.data_type())?;
         }
         Ok(())
     }
@@ -714,6 +725,8 @@ impl Accumulator for SlidingMinAccumulator {
         }
         if let Some(res) = self.moving_min.min() {
             self.min = res.clone();
+        } else if !self.min.is_null() {
+            self.min = ScalarValue::try_from(&self.min.data_type())?;
         }
         Ok(())
     }
@@ -1270,6 +1283,43 @@ mod tests {
         max_acc.update_batch(&[Arc::clone(&dict_array_ref)])?;
         let max_result = max_acc.evaluate()?;
         assert_eq!(max_result, ScalarValue::Utf8(Some("🦀".to_string())));
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_min_max_skips_nulls_and_resets_when_empty() -> Result<()> {
+        let mut min_acc = SlidingMinAccumulator::try_new(&DataType::Int32)?;
+        let mut max_acc = SlidingMaxAccumulator::try_new(&DataType::Int32)?;
+
+        let first: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(20)]));
+        min_acc.update_batch(&[Arc::clone(&first)])?;
+        max_acc.update_batch(&[Arc::clone(&first)])?;
+        assert_eq!(min_acc.evaluate()?, ScalarValue::Int32(Some(10)));
+        assert_eq!(max_acc.evaluate()?, ScalarValue::Int32(Some(20)));
+
+        // Retract 10 and NULL; only 20 remains.
+        let retract_part: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None]));
+        min_acc.retract_batch(&[Arc::clone(&retract_part)])?;
+        max_acc.retract_batch(&[Arc::clone(&retract_part)])?;
+        assert_eq!(min_acc.evaluate()?, ScalarValue::Int32(Some(20)));
+        assert_eq!(max_acc.evaluate()?, ScalarValue::Int32(Some(20)));
+
+        // Push a NULL and retract 20; no non-null values remain, so both must reset to NULL.
+        let null_only: ArrayRef = Arc::new(Int32Array::from(vec![None]));
+        min_acc.update_batch(&[Arc::clone(&null_only)])?;
+        max_acc.update_batch(&[Arc::clone(&null_only)])?;
+        let retract_last: ArrayRef = Arc::new(Int32Array::from(vec![Some(20)]));
+        min_acc.retract_batch(&[Arc::clone(&retract_last)])?;
+        max_acc.retract_batch(&[Arc::clone(&retract_last)])?;
+        assert_eq!(min_acc.evaluate()?, ScalarValue::Int32(None));
+        assert_eq!(max_acc.evaluate()?, ScalarValue::Int32(None));
+
+        // Subsequent non-null values work cleanly after empty state.
+        let next: ArrayRef = Arc::new(Int32Array::from(vec![Some(5)]));
+        min_acc.update_batch(&[Arc::clone(&next)])?;
+        max_acc.update_batch(&[Arc::clone(&next)])?;
+        assert_eq!(min_acc.evaluate()?, ScalarValue::Int32(Some(5)));
+        assert_eq!(max_acc.evaluate()?, ScalarValue::Int32(Some(5)));
         Ok(())
     }
 }

@@ -189,7 +189,7 @@ impl WindowExpr for SlidingAggregateWindowExpr {
 
 impl AggregateWindowExpr for SlidingAggregateWindowExpr {
     fn get_accumulator(&self) -> Result<Box<dyn Accumulator>> {
-        self.aggregate.create_sliding_accumulator()
+        self.aggregate.create_sliding_or_plain_accumulator()
     }
 
     fn filter_expr(&self) -> Option<&Arc<dyn PhysicalExpr>> {
@@ -207,45 +207,75 @@ impl AggregateWindowExpr for SlidingAggregateWindowExpr {
         filter_mask: Option<&BooleanArray>,
     ) -> Result<ScalarValue> {
         if cur_range.start == cur_range.end {
-            self.aggregate
-                .default_value(self.aggregate.field().data_type())
-        } else {
-            // Accumulate any new rows that have entered the window:
-            let update_bound = cur_range.end - last_range.end;
-            if update_bound > 0 {
-                let slice_mask =
-                    filter_mask.map(|m| m.slice(last_range.end, update_bound));
-                let update: Vec<ArrayRef> = value_slice
-                    .iter()
-                    .map(|v| v.slice(last_range.end, update_bound))
-                    .map(|arr| match &slice_mask {
-                        Some(m) => filter_array(&arr, m),
-                        None => Ok(arr),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                accumulator.update_batch(&update)?
+            if last_range.start < last_range.end {
+                if accumulator.supports_retract_batch() {
+                    let retract =
+                        slice_values(value_slice, last_range.clone(), filter_mask)?;
+                    accumulator.retract_batch(&retract)?;
+                } else {
+                    *accumulator = self.get_accumulator()?;
+                }
             }
-
-            // Remove rows that have now left the window:
-            let retract_bound = cur_range.start - last_range.start;
-            if retract_bound > 0 {
-                let slice_mask =
-                    filter_mask.map(|m| m.slice(last_range.start, retract_bound));
-                let retract: Vec<ArrayRef> = value_slice
-                    .iter()
-                    .map(|v| v.slice(last_range.start, retract_bound))
-                    .map(|arr| match &slice_mask {
-                        Some(m) => filter_array(&arr, m),
-                        None => Ok(arr),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                accumulator.retract_batch(&retract)?
-            }
-            accumulator.evaluate()
+            return self
+                .aggregate
+                .default_value(self.aggregate.field().data_type());
         }
+
+        if last_range.start == last_range.end {
+            let update = slice_values(value_slice, cur_range.clone(), filter_mask)?;
+            accumulator.update_batch(&update)?;
+            return accumulator.evaluate();
+        }
+
+        if cur_range.start >= last_range.end
+            || cur_range.start < last_range.start
+            || cur_range.end < last_range.end
+            || (cur_range.start > last_range.start
+                && !accumulator.supports_retract_batch())
+        {
+            *accumulator = self.get_accumulator()?;
+            let update = slice_values(value_slice, cur_range.clone(), filter_mask)?;
+            accumulator.update_batch(&update)?;
+            return accumulator.evaluate();
+        }
+
+        // Accumulate any new rows that have entered the window:
+        if cur_range.end > last_range.end {
+            let update =
+                slice_values(value_slice, last_range.end..cur_range.end, filter_mask)?;
+            accumulator.update_batch(&update)?;
+        }
+
+        // Remove rows that have now left the window:
+        if cur_range.start > last_range.start {
+            let retract = slice_values(
+                value_slice,
+                last_range.start..cur_range.start,
+                filter_mask,
+            )?;
+            accumulator.retract_batch(&retract)?;
+        }
+        accumulator.evaluate()
     }
 
     fn is_constant_in_partition(&self) -> bool {
         false
     }
+}
+
+fn slice_values(
+    value_slice: &[ArrayRef],
+    range: Range<usize>,
+    filter_mask: Option<&BooleanArray>,
+) -> Result<Vec<ArrayRef>> {
+    let len = range.end - range.start;
+    let slice_mask = filter_mask.map(|m| m.slice(range.start, len));
+    value_slice
+        .iter()
+        .map(|v| v.slice(range.start, len))
+        .map(|arr| match &slice_mask {
+            Some(m) => filter_array(&arr, m),
+            None => Ok(arr),
+        })
+        .collect()
 }

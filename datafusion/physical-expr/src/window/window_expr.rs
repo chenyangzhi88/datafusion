@@ -509,13 +509,34 @@ fn is_end_bound_safe_for_range(
             let current_row_value = ScalarValue::try_from_array(orderby_col, idx)?;
 
             if sort_options.descending {
-                current_row_value
-                    .sub(delta)
-                    .map(|value| value > most_recent_row_value)
+                let bound = if !current_row_value.is_null()
+                    && current_row_value.is_unsigned()
+                    && current_row_value < *delta
+                {
+                    current_row_value.sub(&current_row_value)?
+                } else if !current_row_value.is_null()
+                    && matches!(
+                        current_row_value,
+                        ScalarValue::Int64(_) | ScalarValue::UInt64(_)
+                    )
+                {
+                    current_row_value.sub_checked(delta)?
+                } else {
+                    current_row_value.sub(delta)?
+                };
+                Ok(bound > most_recent_row_value)
             } else {
-                current_row_value
-                    .add(delta)
-                    .map(|value| most_recent_row_value > value)
+                let bound = if !current_row_value.is_null()
+                    && matches!(
+                        current_row_value,
+                        ScalarValue::Int64(_) | ScalarValue::UInt64(_)
+                    )
+                {
+                    current_row_value.add_checked(delta)?
+                } else {
+                    current_row_value.add(delta)?
+                };
+                Ok(most_recent_row_value > bound)
             }
         }
     }

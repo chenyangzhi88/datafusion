@@ -41,7 +41,10 @@ use crate::expressions::Column;
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
-use datafusion_common::{Result, ScalarValue, assert_or_internal_err, internal_err, not_impl_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, assert_or_internal_err, internal_err,
+    not_impl_err,
+};
 use datafusion_expr::{AggregateUDF, ReversedUDAF, SetMonotonicity};
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_expr_common::groups_accumulator::GroupsAccumulator;
@@ -542,6 +545,28 @@ impl AggregateFunctionExpr {
             );
         }
         Ok(accumulator)
+    }
+
+    /// Creates a sliding accumulator when supported, falling back to the plain
+    /// accumulator when the aggregate does not implement `retract_batch`.
+    pub fn create_sliding_or_plain_accumulator(&self) -> Result<Box<dyn Accumulator>> {
+        let args = AccumulatorArgs {
+            return_field: Arc::clone(&self.return_field),
+            schema: &self.schema,
+            expr_fields: &self.arg_fields,
+            ignore_nulls: self.ignore_nulls,
+            order_bys: self.order_bys.as_ref(),
+            is_distinct: self.is_distinct,
+            name: &self.name,
+            is_reversed: self.is_reversed,
+            exprs: &self.args,
+        };
+
+        match self.fun.create_sliding_accumulator(args) {
+            Ok(accumulator) => Ok(accumulator),
+            Err(DataFusionError::NotImplemented(_)) => self.create_accumulator(),
+            Err(error) => Err(error),
+        }
     }
 
     /// If the aggregate expression has a specialized

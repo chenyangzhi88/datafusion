@@ -414,13 +414,19 @@ impl WindowFrameStateRange {
                         return Ok(value.clone());
                     }
                     if SEARCH_SIDE == is_descending {
-                        // TODO: Handle positive overflows.
-                        value.add(delta)
+                        if matches!(value, ScalarValue::Int64(_) | ScalarValue::UInt64(_)) {
+                            value.add_checked(delta)
+                        } else {
+                            // TODO: Handle positive overflows.
+                            value.add(delta)
+                        }
                     } else if value.is_unsigned() && value < delta {
                         // NOTE: This gets a polymorphic zero without having long coercion code for ScalarValue.
                         //       If we decide to implement a "default" construction mechanism for ScalarValue,
                         //       change the following statement to use that.
                         value.sub(value)
+                    } else if matches!(value, ScalarValue::Int64(_) | ScalarValue::UInt64(_)) {
+                        value.sub_checked(delta)
                     } else {
                         // TODO: Handle negative overflows.
                         value.sub(delta)
@@ -907,5 +913,59 @@ mod tests {
                 (Range::<usize> { start: 4, end: 8 }, 5),
             ],
         )
+    }
+
+    #[test]
+    fn test_window_frame_range_int64_overflow() {
+        use arrow::array::{Int64Array, UInt64Array};
+        use datafusion_common::DataFusionError;
+        use arrow::error::ArrowError;
+
+        let asc = vec![SortOptions {
+            descending: false,
+            nulls_first: true,
+        }];
+
+        // i64::MAX + 1 FOLLOWING overflows
+        let frame_pos = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::CurrentRow,
+            WindowFrameBound::Following(ScalarValue::Int64(Some(1))),
+        ));
+        let cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![i64::MAX]))];
+        let mut ctx = WindowFrameContext::new(frame_pos, asc.clone());
+        let err = ctx.calculate_range(&cols, &(0..0), 1, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            DataFusionError::ArrowError(ref e, _) if matches!(e.as_ref(), ArrowError::ArithmeticOverflow(_))
+        ));
+
+        // i64::MIN - 1 PRECEDING overflows
+        let frame_neg = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::Preceding(ScalarValue::Int64(Some(1))),
+            WindowFrameBound::CurrentRow,
+        ));
+        let cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![i64::MIN]))];
+        let mut ctx = WindowFrameContext::new(frame_neg, asc.clone());
+        let err = ctx.calculate_range(&cols, &(0..0), 1, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            DataFusionError::ArrowError(ref e, _) if matches!(e.as_ref(), ArrowError::ArithmeticOverflow(_))
+        ));
+
+        // u64::MAX + 1 FOLLOWING overflows
+        let frame_u64 = Arc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::CurrentRow,
+            WindowFrameBound::Following(ScalarValue::UInt64(Some(1))),
+        ));
+        let cols: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(vec![u64::MAX]))];
+        let mut ctx = WindowFrameContext::new(frame_u64, asc);
+        let err = ctx.calculate_range(&cols, &(0..0), 1, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            DataFusionError::ArrowError(ref e, _) if matches!(e.as_ref(), ArrowError::ArithmeticOverflow(_))
+        ));
     }
 }
