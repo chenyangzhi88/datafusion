@@ -27,8 +27,8 @@ use std::sync::Arc;
 use crate::optimizer::PhysicalOptimizerRule;
 use crate::output_requirements::OutputRequirementExec;
 use crate::utils::{
-    add_sort_above_with_check, is_coalesce_partitions, is_repartition,
-    is_sort_preserving_merge,
+    add_sort_above_with_check_with_default_nulls_first, default_nulls_first,
+    is_coalesce_partitions, is_repartition, is_sort_preserving_merge,
 };
 
 use arrow::compute::SortOptions;
@@ -1359,13 +1359,14 @@ pub fn ensure_distribution(
                     // make sure ordering requirements are still satisfied after.
                     if ordering_satisfied {
                         // Make sure to satisfy ordering requirement:
-                        child = add_sort_above_with_check(
+                        child = add_sort_above_with_check_with_default_nulls_first(
                             child,
                             sort_req,
                             plan.as_any()
                                 .downcast_ref::<OutputRequirementExec>()
                                 .map(|output| output.fetch())
                                 .unwrap_or(None),
+                            default_nulls_first(config),
                         )?;
                     }
                 }

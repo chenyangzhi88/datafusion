@@ -19,7 +19,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::utils::{
-    add_sort_above, is_sort, is_sort_preserving_merge, is_union, is_window,
+    add_sort_above_with_default_nulls_first, is_sort, is_sort_preserving_merge, is_union,
+    is_window, sort_requirement_to_expr,
 };
 
 use arrow::datatypes::SchemaRef;
@@ -78,8 +79,17 @@ pub fn assign_initial_requirements(sort_push_down: &mut SortPushDown) {
 
 /// Tries to push down the sort requirements as far as possible, if decides a `SortExec` is unnecessary removes it.
 pub fn pushdown_sorts(sort_push_down: SortPushDown) -> Result<SortPushDown> {
+    pushdown_sorts_with_default_nulls_first(sort_push_down, false)
+}
+
+pub(crate) fn pushdown_sorts_with_default_nulls_first(
+    sort_push_down: SortPushDown,
+    default_nulls_first: bool,
+) -> Result<SortPushDown> {
     sort_push_down
-        .transform_down(pushdown_sorts_helper)
+        .transform_down(|sort_push_down| {
+            pushdown_sorts_helper(sort_push_down, default_nulls_first)
+        })
         .map(|transformed| transformed.data)
 }
 
@@ -94,6 +104,7 @@ fn min_fetch(f1: Option<usize>, f2: Option<usize>) -> Option<usize> {
 
 fn pushdown_sorts_helper(
     mut sort_push_down: SortPushDown,
+    default_nulls_first: bool,
 ) -> Result<Transformed<SortPushDown>> {
     let plan = sort_push_down.plan;
     let parent_fetch = sort_push_down.data.fetch;
@@ -118,7 +129,7 @@ fn pushdown_sorts_helper(
                 Some(OrderingRequirements::from(sort_ordering));
             // Recursive call to helper, so it doesn't transform_down and miss
             // the new node (previous child of sort):
-            return pushdown_sorts_helper(sort_push_down);
+            return pushdown_sorts_helper(sort_push_down, default_nulls_first);
         }
         sort_push_down.plan = plan;
         return Ok(Transformed::no(sort_push_down));
@@ -150,10 +161,11 @@ fn pushdown_sorts_helper(
             // pushed down. Replace it with a sort that matches the pushed-down
             // ordering, and continue the pushdown.
             // Add back the sort:
-            sort_push_down = add_sort_above(
+            sort_push_down = add_sort_above_with_default_nulls_first(
                 sort_push_down,
                 parent_requirement.into_single(),
                 parent_fetch,
+                default_nulls_first,
             );
             // Update pushdown requirements:
             sort_push_down.children[0].data = ParentRequirements {
@@ -176,7 +188,7 @@ fn pushdown_sorts_helper(
             };
             // Recursive call to helper, so it doesn't transform_down and miss
             // the new node (previous child of sort):
-            return pushdown_sorts_helper(sort_push_down);
+            return pushdown_sorts_helper(sort_push_down, default_nulls_first);
         }
     }
 
@@ -193,6 +205,7 @@ fn pushdown_sorts_helper(
         &sort_push_down.plan,
         parent_requirement.clone(),
         parent_fetch,
+        default_nulls_first,
     )? {
         // For operators that can take a sort pushdown, continue with updated
         // requirements:
@@ -204,10 +217,11 @@ fn pushdown_sorts_helper(
         sort_push_down.data.ordering_requirement = None;
     } else {
         // Can not push down requirements, add new `SortExec`:
-        sort_push_down = add_sort_above(
+        sort_push_down = add_sort_above_with_default_nulls_first(
             sort_push_down,
             parent_requirement.into_single(),
             parent_fetch,
+            default_nulls_first,
         );
         assign_initial_requirements(&mut sort_push_down);
     }
@@ -220,6 +234,7 @@ fn pushdown_requirement_to_children(
     plan: &Arc<dyn ExecutionPlan>,
     parent_required: OrderingRequirements,
     parent_fetch: Option<usize>,
+    default_nulls_first: bool,
 ) -> Result<Option<Vec<Option<OrderingRequirements>>>> {
     // If there is a limit on the parent plan we cannot push it down through operators that change the cardinality.
     // E.g. consider if LIMIT 2 is applied below a FilteExec that filters out 1/2 of the rows we'll end up with 1 row instead of 2.
@@ -325,7 +340,7 @@ fn pushdown_requirement_to_children(
             .first()
             .iter()
             .cloned()
-            .map(Into::into)
+            .map(|req| sort_requirement_to_expr(req, default_nulls_first))
             .collect();
         let eqp = smj.properties().equivalence_properties();
         match expr_source_side(eqp, parent_ordering, smj.join_type(), left_columns_len) {
@@ -369,7 +384,14 @@ fn pushdown_requirement_to_children(
         // Pushing down is not beneficial
         Ok(None)
     } else if is_sort_preserving_merge(plan) {
-        let new_ordering = LexOrdering::from(parent_required.first().clone());
+        let new_ordering = LexOrdering::new(
+            parent_required
+                .first()
+                .iter()
+                .cloned()
+                .map(|req| sort_requirement_to_expr(req, default_nulls_first)),
+        )
+        .expect("A LexOrdering from LexRequirement must be non-degenerate");
         let mut spm_eqs = plan.equivalence_properties().clone();
         let old_ordering = spm_eqs.output_ordering().unwrap();
         // Sort preserving merge will have new ordering, one requirement above is pushed down to its below.

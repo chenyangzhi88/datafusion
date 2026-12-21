@@ -17,8 +17,12 @@
 
 use std::sync::Arc;
 
+use arrow::compute::SortOptions;
 use datafusion_common::Result;
-use datafusion_physical_expr::{LexOrdering, LexRequirement};
+use datafusion_common::config::ConfigOptions;
+use datafusion_physical_expr_common::sort_expr::{
+    LexOrdering, LexRequirement, PhysicalSortExpr, PhysicalSortRequirement,
+};
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -28,6 +32,27 @@ use datafusion_physical_plan::tree_node::PlanContext;
 use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+
+/// Returns whether ascending sort requirements with unspecified null ordering
+/// should default to `NULLS FIRST` based on `config.sql_parser.default_null_ordering`.
+pub(crate) fn default_nulls_first(config: &ConfigOptions) -> bool {
+    matches!(
+        config.sql_parser.default_null_ordering.as_str(),
+        "nulls_min" | "nulls_first"
+    )
+}
+
+/// Materializes a [`PhysicalSortRequirement`] into a [`PhysicalSortExpr`],
+/// falling back to `ASC` with `default_nulls_first` when `options` is `None`.
+pub(crate) fn sort_requirement_to_expr(
+    req: PhysicalSortRequirement,
+    default_nulls_first: bool,
+) -> PhysicalSortExpr {
+    let options = req
+        .options
+        .unwrap_or_else(|| SortOptions::new(false, default_nulls_first));
+    PhysicalSortExpr::new(req.expr, options)
+}
 
 /// This utility function adds a `SortExec` above an operator according to the
 /// given ordering requirements while preserving the original partitioning.
@@ -40,6 +65,17 @@ pub fn add_sort_above<T: Clone + Default>(
     sort_requirements: LexRequirement,
     fetch: Option<usize>,
 ) -> PlanContext<T> {
+    add_sort_above_with_default_nulls_first(node, sort_requirements, fetch, false)
+}
+
+/// Same as [`add_sort_above`], except requirements with `options: None` use
+/// `SortOptions::new(false, default_nulls_first)`.
+pub(crate) fn add_sort_above_with_default_nulls_first<T: Clone + Default>(
+    node: PlanContext<T>,
+    sort_requirements: LexRequirement,
+    fetch: Option<usize>,
+    default_nulls_first: bool,
+) -> PlanContext<T> {
     let mut sort_reqs: Vec<_> = sort_requirements.into();
     sort_reqs.retain(|sort_expr| {
         node.plan
@@ -47,7 +83,10 @@ pub fn add_sort_above<T: Clone + Default>(
             .is_expr_constant(&sort_expr.expr)
             .is_none()
     });
-    let sort_exprs = sort_reqs.into_iter().map(Into::into).collect::<Vec<_>>();
+    let sort_exprs = sort_reqs
+        .into_iter()
+        .map(|req| sort_requirement_to_expr(req, default_nulls_first))
+        .collect::<Vec<_>>();
     let Some(ordering) = LexOrdering::new(sort_exprs) else {
         return node;
     };
@@ -66,12 +105,33 @@ pub fn add_sort_above_with_check<T: Clone + Default>(
     sort_requirements: LexRequirement,
     fetch: Option<usize>,
 ) -> Result<PlanContext<T>> {
+    add_sort_above_with_check_with_default_nulls_first(
+        node,
+        sort_requirements,
+        fetch,
+        false,
+    )
+}
+
+/// Same as [`add_sort_above_with_check`], except requirements with `options: None`
+/// use `SortOptions::new(false, default_nulls_first)`.
+pub(crate) fn add_sort_above_with_check_with_default_nulls_first<T: Clone + Default>(
+    node: PlanContext<T>,
+    sort_requirements: LexRequirement,
+    fetch: Option<usize>,
+    default_nulls_first: bool,
+) -> Result<PlanContext<T>> {
     if !node
         .plan
         .equivalence_properties()
         .ordering_satisfy_requirement(sort_requirements.clone())?
     {
-        Ok(add_sort_above(node, sort_requirements, fetch))
+        Ok(add_sort_above_with_default_nulls_first(
+            node,
+            sort_requirements,
+            fetch,
+            default_nulls_first,
+        ))
     } else {
         Ok(node)
     }
