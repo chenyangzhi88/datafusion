@@ -46,6 +46,9 @@ pub struct BatchBuilder {
     /// The current [`BatchCursor`] for each stream
     cursors: Vec<BatchCursor>,
 
+    /// An input advanced while an output still referenced its previous batch.
+    retired_batches: bool,
+
     /// The accumulated stream indexes from which to pull rows
     /// Consists of a tuple of `(batch_idx, row_idx)`
     indices: Vec<(usize, usize)>,
@@ -63,6 +66,7 @@ impl BatchBuilder {
             schema,
             batches: Vec::with_capacity(stream_count * 2),
             cursors: vec![BatchCursor::default(); stream_count],
+            retired_batches: false,
             indices: Vec::with_capacity(batch_size),
             reservation,
         }
@@ -72,9 +76,24 @@ impl BatchBuilder {
     pub fn push_batch(&mut self, stream_idx: usize, batch: RecordBatch) -> Result<()> {
         self.reservation
             .try_grow(get_record_batch_memory_size(&batch))?;
+        let cursor = &mut self.cursors[stream_idx];
+        if let Some((owner, previous)) = self.batches.get_mut(cursor.batch_idx)
+            && *owner == stream_idx
+        {
+            // Between outputs no index can refer to the exhausted batch.
+            // Reuse its slot instead of walking all runs after every row.
+            if self.indices.is_empty() {
+                self.reservation
+                    .shrink(get_record_batch_memory_size(previous));
+                *previous = batch;
+                cursor.row_idx = 0;
+                return Ok(());
+            }
+            self.retired_batches = true;
+        }
         let batch_idx = self.batches.len();
         self.batches.push((stream_idx, batch));
-        self.cursors[stream_idx] = BatchCursor {
+        *cursor = BatchCursor {
             batch_idx,
             row_idx: 0,
         };
@@ -116,6 +135,13 @@ impl BatchBuilder {
 
         let columns = (0..self.schema.fields.len())
             .map(|column_idx| {
+                // An acknowledged row stream can request a single row even
+                // when thousands of runs are live. Interleave only the selected
+                // array in this case, keeping the output independently owned.
+                if let [(batch, row)] = self.indices.as_slice() {
+                    let array = self.batches[*batch].1.column(column_idx);
+                    return Ok(interleave(&[array.as_ref()], &[(0, *row)])?);
+                }
                 let arrays: Vec<_> = self
                     .batches
                     .iter()
@@ -127,6 +153,16 @@ impl BatchBuilder {
 
         self.indices.clear();
 
+        if std::mem::take(&mut self.retired_batches) {
+            self.drop_retired_batches();
+        }
+        Ok(Some(RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            columns,
+        )?))
+    }
+
+    fn drop_retired_batches(&mut self) {
         // New cursors are only created once the previous cursor for the stream
         // is finished. This means all remaining rows from all but the last batch
         // for each stream have been yielded to the newly created record batch
@@ -147,10 +183,5 @@ impl BatchBuilder {
             }
             retain
         });
-
-        Ok(Some(RecordBatch::try_new(
-            Arc::clone(&self.schema),
-            columns,
-        )?))
     }
 }

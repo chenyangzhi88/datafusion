@@ -38,6 +38,14 @@ use crate::error::Result;
 use crate::error::{_internal_datafusion_err, _internal_err};
 use std::cell::RefCell;
 
+/// Bounded-size label for a large binary literal in an inferred schema.
+/// Use independent seeds so the label isn't a single 64-bit hash-table key.
+pub fn binary_literal_fingerprint(bytes: &[u8]) -> u128 {
+    let high = RandomState::with_seeds(0, 1, 2, 3).hash_one(bytes);
+    let low = RandomState::with_seeds(4, 5, 6, 7).hash_one(bytes);
+    (u128::from(high) << 64) | u128::from(low)
+}
+
 // Combines two hashes into one hash
 #[inline]
 pub fn combine_hashes(l: u64, r: u64) -> u64 {
