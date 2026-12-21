@@ -1484,6 +1484,20 @@ impl SessionStateBuilder {
         self
     }
 
+    /// Build with an exact, already configured scalar name map. The caller
+    /// owns alias resolution and has applied `with_updated_config` for this
+    /// session. This replaces the scalar list, including any defaults.
+    /// Keep local overrides separate from the shared base until enumeration.
+    pub fn build_with_resolved_scalar_functions(
+        mut self,
+        functions: FunctionMap<ScalarUDF>,
+    ) -> SessionState {
+        self.scalar_functions = None;
+        let mut state = self.build();
+        state.scalar_functions = functions;
+        state
+    }
+
     /// Builds a [`SessionState`] with the current configuration.
     ///
     /// Note that there is an explicit option for enabling catalog and schema defaults

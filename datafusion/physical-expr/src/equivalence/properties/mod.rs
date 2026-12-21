@@ -17,6 +17,9 @@
 
 mod dependency; // Submodule containing DependencyMap and Dependencies
 mod joins; // Submodule containing join_equivalence_properties
+mod projection;
+#[cfg(test)]
+mod tests;
 mod union; // Submodule containing calculate_union
 
 pub use joins::*;
@@ -26,10 +29,7 @@ use std::fmt::{self, Display};
 use std::mem;
 use std::sync::Arc;
 
-use self::dependency::{
-    Dependencies, DependencyMap, construct_prefix_orderings,
-    generate_dependency_orderings, referred_dependencies,
-};
+use self::dependency::DependencyMap;
 use crate::equivalence::{
     AcrossPartitions, EquivalenceGroup, OrderingEquivalenceClass, ProjectionMapping,
 };
@@ -1039,68 +1039,7 @@ impl EquivalenceProperties {
         // Get dependency map for existing orderings:
         oeq_class = Self::substitute_oeq_class(&self.schema, &mapping, oeq_class);
         let dependency_map = self.construct_dependency_map(oeq_class, &mapping);
-        let orderings = mapping.iter().flat_map(|(source, targets)| {
-            referred_dependencies(&dependency_map, source)
-                .into_iter()
-                .filter_map(|deps| {
-                    let ep = get_expr_properties(source, &deps, &self.schema);
-                    let sort_properties = ep.map(|prop| prop.sort_properties);
-                    if let Ok(SortProperties::Ordered(options)) = sort_properties {
-                        Some((options, deps))
-                    } else {
-                        // Do not consider unordered cases.
-                        None
-                    }
-                })
-                .flat_map(|(options, relevant_deps)| {
-                    // Generate dependent orderings (i.e. prefixes for targets):
-                    let dependency_orderings =
-                        generate_dependency_orderings(&relevant_deps, &dependency_map);
-                    let sort_exprs = targets.iter().map(|(target, _)| {
-                        PhysicalSortExpr::new(Arc::clone(target), options)
-                    });
-                    if dependency_orderings.is_empty() {
-                        sort_exprs.map(|sort_expr| [sort_expr].into()).collect()
-                    } else {
-                        sort_exprs
-                            .flat_map(|sort_expr| {
-                                let mut result = dependency_orderings.clone();
-                                for ordering in result.iter_mut() {
-                                    ordering.push(sort_expr.clone());
-                                }
-                                result
-                            })
-                            .collect::<Vec<_>>()
-                    }
-                })
-        });
-
-        // Add valid projected orderings. For example, if existing ordering is
-        // `a + b` and projection is `[a -> a_new, b -> b_new]`, we need to
-        // preserve `a_new + b_new` as ordered. Please note that `a_new` and
-        // `b_new` themselves need not be ordered. Such dependencies cannot be
-        // deduced via the pass above.
-        let projected_orderings = dependency_map.iter().flat_map(|(sort_expr, node)| {
-            let mut prefixes = construct_prefix_orderings(sort_expr, &dependency_map);
-            if prefixes.is_empty() {
-                // If prefix is empty, there is no dependency. Insert
-                // empty ordering:
-                if let Some(target) = &node.target {
-                    prefixes.push([target.clone()].into());
-                }
-            } else {
-                // Append current ordering on top its dependencies:
-                for ordering in prefixes.iter_mut() {
-                    if let Some(target) = &node.target {
-                        ordering.push(target.clone());
-                    }
-                }
-            }
-            prefixes
-        });
-
-        // Simplify each ordering by removing redundant sections:
-        orderings.chain(projected_orderings).collect()
+        projection::orderings(&mapping, &dependency_map, &self.schema)
     }
 
     /// Projects constraints according to the given projection mapping.
@@ -1426,55 +1365,4 @@ fn expr_refers(
             .children()
             .iter()
             .any(|child| expr_refers(child, referred_expr))
-}
-
-/// This function examines the given expression and its properties to determine
-/// the ordering properties of the expression. The range knowledge is not utilized
-/// yet in the scope of this function.
-///
-/// # Parameters
-///
-/// - `expr`: A reference to the source expression (`Arc<dyn PhysicalExpr>`) for
-///   which ordering properties need to be determined.
-/// - `dependencies`: A reference to `Dependencies`, containing sort expressions
-///   referred to by `expr`.
-/// - `schema``: A reference to the schema which the `expr` columns refer.
-///
-/// # Returns
-///
-/// A `SortProperties` indicating the ordering information of the given expression.
-fn get_expr_properties(
-    expr: &Arc<dyn PhysicalExpr>,
-    dependencies: &Dependencies,
-    schema: &SchemaRef,
-) -> Result<ExprProperties> {
-    if let Some(column_order) = dependencies.iter().find(|&order| expr.eq(&order.expr)) {
-        // If exact match is found, return its ordering.
-        Ok(ExprProperties {
-            sort_properties: SortProperties::Ordered(column_order.options),
-            range: Interval::make_unbounded(&expr.data_type(schema)?)?,
-            preserves_lex_ordering: false,
-        })
-    } else if expr.as_any().downcast_ref::<Column>().is_some() {
-        Ok(ExprProperties {
-            sort_properties: SortProperties::Unordered,
-            range: Interval::make_unbounded(&expr.data_type(schema)?)?,
-            preserves_lex_ordering: false,
-        })
-    } else if let Some(literal) = expr.as_any().downcast_ref::<Literal>() {
-        Ok(ExprProperties {
-            sort_properties: SortProperties::Singleton,
-            range: literal.value().into(),
-            preserves_lex_ordering: true,
-        })
-    } else {
-        // Find orderings of its children
-        let child_states = expr
-            .children()
-            .iter()
-            .map(|child| get_expr_properties(child, dependencies, schema))
-            .collect::<Result<Vec<_>>>()?;
-        // Calculate expression ordering using ordering of its children.
-        expr.get_properties(&child_states)
-    }
 }

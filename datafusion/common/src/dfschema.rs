@@ -231,21 +231,47 @@ impl DFSchema {
 
     /// Check if the schema have some fields with the same name
     pub fn check_names(&self) -> Result<()> {
+        let width = self.fields().len().min(self.field_qualifiers.len());
+        if width < 2 {
+            return Ok(());
+        }
+
+        let duplicate = |qualifier: Option<&TableReference>, name: &str| {
+            _schema_err!(match qualifier {
+                Some(table) => SchemaError::DuplicateQualifiedField {
+                    qualifier: Box::new(table.clone()),
+                    name: name.to_owned(),
+                },
+                None => SchemaError::DuplicateUnqualifiedField {
+                    name: name.to_owned(),
+                },
+            })
+        };
+
+        // With one common qualifier (including None), only the field name
+        // distinguishes columns. Check in input order to report the first duplicate.
+        let qualifiers = &self.field_qualifiers[..width];
+        let first = &qualifiers[0];
+        if qualifiers[1..].iter().all(|q| q == first) {
+            let mut names = crate::HashSet::with_capacity(width);
+            for field in &self.fields()[..width] {
+                if !names.insert(field.name()) {
+                    return duplicate(first.as_ref(), field.name());
+                }
+            }
+            return Ok(());
+        }
+
+        // Mixed qualifiers need the ordered ambiguity check after all duplicates.
         let mut qualified_names = BTreeSet::new();
         let mut unqualified_names = BTreeSet::new();
-
-        for (field, qualifier) in self.inner.fields().iter().zip(&self.field_qualifiers) {
-            if let Some(qualifier) = qualifier {
-                if !qualified_names.insert((qualifier, field.name())) {
-                    return _schema_err!(SchemaError::DuplicateQualifiedField {
-                        qualifier: Box::new(qualifier.clone()),
-                        name: field.name().to_string(),
-                    });
-                }
-            } else if !unqualified_names.insert(field.name()) {
-                return _schema_err!(SchemaError::DuplicateUnqualifiedField {
-                    name: field.name().to_string()
-                });
+        for (qualifier, field) in self.iter() {
+            let inserted = match qualifier {
+                Some(table) => qualified_names.insert((table, field.name())),
+                None => unqualified_names.insert(field.name()),
+            };
+            if !inserted {
+                return duplicate(qualifier, field.name());
             }
         }
 

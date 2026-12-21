@@ -1589,3 +1589,54 @@ fn grouping_id_width_keeps_primitive_boundaries_and_widens_one_key() {
         assert_eq!(Aggregate::grouping_id_type(count), expected);
     }
 }
+
+#[test]
+fn projection_derives_fields_and_validates_names_before_propagating_dependencies()
+-> datafusion_common::Result<()> {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field};
+    use datafusion_common::{
+        Column, DFSchema, FunctionalDependence, FunctionalDependencies,
+    };
+
+    let input = DFSchema::new_with_metadata(
+        ["a", "b"]
+            .into_iter()
+            .map(|name| (None, Arc::new(Field::new(name, DataType::Int64, true))))
+            .collect(),
+        [("scope".to_owned(), "test".to_owned())].into(),
+    )?;
+    let relation = |schema| {
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(schema),
+        })
+    };
+    let column = |name: &str| Expr::Column(Column::new_unqualified(name));
+    let columns = [column("b"), column("a")];
+    let plain = relation(input.clone());
+    let projected = projection_schema(&plain, &columns)?;
+    assert!(projected.functional_dependencies().is_empty());
+    assert_eq!(projected.field(0).name(), "b");
+    assert_eq!(projected.metadata()["scope"], "test");
+    assert!(projection_schema(&plain, &[column("missing")]).is_err());
+    assert!(projection_schema(&plain, &[column("a"), column("b").alias("a")]).is_err());
+
+    let dependencies = FunctionalDependencies::new(vec![FunctionalDependence::new(
+        vec![1],
+        vec![0],
+        false,
+    )]);
+    let dependent = relation(input.with_functional_dependencies(dependencies)?);
+    let projected = projection_schema(&dependent, &columns)?;
+    assert_eq!(
+        projected.functional_dependencies(),
+        &FunctionalDependencies::new(vec![FunctionalDependence::new(
+            vec![0],
+            vec![1],
+            false
+        )])
+    );
+    Ok(())
+}

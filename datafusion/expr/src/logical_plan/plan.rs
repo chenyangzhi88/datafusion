@@ -3791,6 +3791,12 @@ fn calc_func_dependencies_for_project(
     exprs: &[Expr],
     input: &LogicalPlan,
 ) -> Result<FunctionalDependencies> {
+    let dependencies = input.schema().functional_dependencies();
+    // Field derivation and name validation have already run. With nothing
+    // to propagate, even a single output need not copy every input name.
+    if dependencies.is_empty() {
+        return Ok(FunctionalDependencies::empty());
+    }
     let input_fields = input.schema().field_names();
     // Calculate expression indices (if present) in the input schema.
     let proj_indices = exprs
@@ -3839,10 +3845,7 @@ fn calc_func_dependencies_for_project(
         .flatten()
         .collect::<Vec<_>>();
 
-    Ok(input
-        .schema()
-        .functional_dependencies()
-        .project_functional_dependencies(&proj_indices, exprs.len()))
+    Ok(dependencies.project_functional_dependencies(&proj_indices, exprs.len()))
 }
 
 /// Sorts its input according to a list of sort expressions.
