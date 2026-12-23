@@ -133,6 +133,17 @@ pub trait PhysicalPlanner: Send + Sync {
 /// This trait exposes the ability to plan an [`ExecutionPlan`] out of a [`LogicalPlan`].
 #[async_trait]
 pub trait ExtensionPlanner {
+    /// Optional whole-output cardinality for a filter or semi join.
+    /// Advisory only. No change to predicate evaluation or plan properties.
+    fn estimate_output_rows(
+        &self,
+        _node: &LogicalPlan,
+        _inputs: &[&dyn ExecutionPlan],
+        _state: &SessionState,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Create a physical plan for a [`UserDefinedLogicalNode`].
     ///
     /// `input_dfschema`: the logical plan schema for the inputs to this node
@@ -1068,6 +1079,9 @@ impl DefaultPhysicalPlanner {
                 predicate, input, ..
             }) => {
                 let physical_input = children.one()?;
+                let estimate = self.extension_planners.iter().find_map(|p| {
+                    p.estimate_output_rows(node, &[physical_input.as_ref()], session_state)
+                });
                 let input_dfschema = input.schema();
 
                 let runtime_expr =
@@ -1106,7 +1120,7 @@ impl DefaultPhysicalPlanner {
                     .options()
                     .optimizer
                     .default_filter_selectivity;
-                Arc::new(filter.with_default_selectivity(selectivity)?)
+                Arc::new(filter.with_default_selectivity(selectivity)?.with_estimated_rows(estimate))
             }
             LogicalPlan::Repartition(Repartition {
                 input,
@@ -1588,24 +1602,23 @@ impl DefaultPhysicalPlanner {
                         vec![SortOptions::default(); join_on_len],
                         *null_equality,
                     )?)
-                } else if session_state.config().target_partitions() > 1
-                    && session_state.config().repartition_joins()
-                    && prefer_hash_join
-                    && !*null_aware
-                // Null-aware joins must use CollectLeft
-                {
-                    Arc::new(HashJoinExec::try_new(
-                        physical_left,
-                        physical_right,
-                        join_on,
-                        join_filter,
-                        join_type,
-                        None,
-                        PartitionMode::Auto,
-                        *null_equality,
-                        *null_aware,
-                    )?)
                 } else {
+                    let mode = if session_state.config().target_partitions() > 1
+                        && session_state.config().repartition_joins()
+                        && prefer_hash_join
+                        && !*null_aware
+                    {
+                        PartitionMode::Auto
+                    } else {
+                        PartitionMode::CollectLeft
+                    };
+                    let estimate = if matches!(join_type, JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi) {
+                        self.extension_planners.iter().find_map(|p| {
+                            p.estimate_output_rows(node, &[physical_left.as_ref(), physical_right.as_ref()], session_state)
+                        })
+                    } else {
+                        None
+                    };
                     Arc::new(HashJoinExec::try_new(
                         physical_left,
                         physical_right,
@@ -1613,10 +1626,10 @@ impl DefaultPhysicalPlanner {
                         join_filter,
                         join_type,
                         None,
-                        PartitionMode::CollectLeft,
+                        mode,
                         *null_equality,
                         *null_aware,
-                    )?)
+                    )?.with_estimated_rows(estimate))
                 };
 
                 // If plan was mutated previously then need to create the ExecutionPlan

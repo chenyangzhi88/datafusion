@@ -84,6 +84,7 @@ pub struct FilterExec {
     metrics: ExecutionPlanMetricsSet,
     /// Selectivity for statistics. 0 = no rows, 100 = all rows
     default_selectivity: u8,
+    estimated_rows: Option<usize>,
     /// Properties equivalence properties, partitioning, etc.
     cache: Arc<PlanProperties>,
     /// The projection indices of the columns in the output schema of join
@@ -100,6 +101,7 @@ pub struct FilterExecBuilder {
     input: Arc<dyn ExecutionPlan>,
     projection: Option<ProjectionRef>,
     default_selectivity: u8,
+    estimated_rows: Option<usize>,
     batch_size: usize,
     fetch: Option<usize>,
 }
@@ -112,6 +114,7 @@ impl FilterExecBuilder {
             input,
             projection: None,
             default_selectivity: FILTER_EXEC_DEFAULT_SELECTIVITY,
+            estimated_rows: None,
             batch_size: FILTER_EXEC_DEFAULT_BATCH_SIZE,
             fetch: None,
         }
@@ -207,6 +210,7 @@ impl FilterExecBuilder {
             input: self.input,
             metrics: ExecutionPlanMetricsSet::new(),
             default_selectivity: self.default_selectivity,
+            estimated_rows: self.estimated_rows,
             cache: Arc::new(cache),
             projection: self.projection,
             batch_size: self.batch_size,
@@ -222,6 +226,7 @@ impl From<&FilterExec> for FilterExecBuilder {
             input: Arc::clone(&exec.input),
             projection: exec.projection.clone(),
             default_selectivity: exec.default_selectivity,
+            estimated_rows: exec.estimated_rows,
             batch_size: exec.batch_size,
             fetch: exec.fetch,
             // We could cache / copy over PlanProperties
@@ -239,6 +244,19 @@ impl FilterExec {
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Self> {
         FilterExecBuilder::new(predicate, input).build()
+    }
+
+    /// Set an advisory whole-output cardinality from the logical planner.
+    /// It includes restrictions already applied by the source.
+    pub fn with_estimated_rows(mut self, rows: Option<usize>) -> Self {
+        self.estimated_rows = rows;
+        self
+    }
+
+    /// Whether the planner supplied a whole-output estimate. It is not a
+    /// bound on the number of rows an execution may have to retain.
+    pub fn has_estimated_rows(&self) -> bool {
+        self.estimated_rows.is_some()
     }
 
     /// Get a batch size
@@ -280,6 +298,7 @@ impl FilterExec {
             input: Arc::clone(&self.input),
             metrics: self.metrics.clone(),
             default_selectivity: self.default_selectivity,
+            estimated_rows: self.estimated_rows,
             cache: Arc::clone(&self.cache),
             projection: self.projection.clone(),
             batch_size,
@@ -578,12 +597,36 @@ impl ExecutionPlan for FilterExec {
     /// predicate's selectivity value can be determined for the incoming data.
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
         let input_stats = self.input.partition_statistics(partition)?;
-        let stats = Self::statistics_helper(
+        // Retain interval analysis for column bounds. A planner estimate
+        // replaces the row/byte calculation, never scales its result again.
+        let input_rows = input_stats.num_rows;
+        let input_bytes = input_stats.total_byte_size;
+        let mut stats = Self::statistics_helper(
             &self.input.schema(),
             input_stats,
             self.predicate(),
             self.default_selectivity,
         )?;
+        if let Some(rows) = self.estimated_rows {
+            let rows = match partition {
+                None => rows,
+                Some(i) => {
+                    let n = self.properties().output_partitioning().partition_count().max(1);
+                    rows / n + usize::from(i < rows % n)
+                }
+            };
+            stats.num_rows = Precision::Inexact(rows);
+            for col in &mut stats.column_statistics {
+                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
+            }
+            stats.total_byte_size = match (input_rows.get_value(), input_bytes.get_value()) {
+                (Some(&n), Some(&bytes)) if n > 0 => Precision::Inexact(
+                    (bytes as u128 * rows as u128).div_ceil(n as u128)
+                        .min(usize::MAX as u128) as usize,
+                ),
+                _ => Precision::Absent,
+            };
+        }
         Ok(stats.project(self.projection.as_ref()))
     }
 
@@ -723,6 +766,7 @@ impl ExecutionPlan for FilterExec {
                 input: Arc::clone(&filter_input),
                 metrics: self.metrics.clone(),
                 default_selectivity: self.default_selectivity,
+                estimated_rows: self.estimated_rows,
                 cache: Arc::new(Self::compute_properties(
                     &filter_input,
                     &new_predicate,
@@ -752,6 +796,7 @@ impl ExecutionPlan for FilterExec {
             input: Arc::clone(&self.input),
             metrics: self.metrics.clone(),
             default_selectivity: self.default_selectivity,
+            estimated_rows: self.estimated_rows,
             cache: Arc::clone(&self.cache),
             projection: self.projection.clone(),
             batch_size: self.batch_size,

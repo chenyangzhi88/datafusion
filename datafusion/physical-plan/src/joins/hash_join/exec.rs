@@ -292,6 +292,7 @@ impl HashJoinExecBuilder {
                 column_indices: vec![],
                 null_equality: NullEquality::NullEqualsNothing,
                 null_aware: false,
+                estimated_rows: None,
                 dynamic_filter: None,
                 // Will be computed at when plan will be built.
                 cache: stub_properties(),
@@ -435,6 +436,7 @@ impl HashJoinExecBuilder {
             projection,
             null_equality,
             null_aware,
+            estimated_rows,
             dynamic_filter,
             fetch,
             // Recomputed.
@@ -483,6 +485,7 @@ impl HashJoinExecBuilder {
             column_indices,
             null_equality,
             null_aware,
+            estimated_rows,
             cache: Arc::new(cache),
             dynamic_filter,
             fetch,
@@ -513,6 +516,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 column_indices: exec.column_indices.clone(),
                 null_equality: exec.null_equality,
                 null_aware: exec.null_aware,
+                estimated_rows: exec.estimated_rows,
                 cache: Arc::clone(&exec.cache),
                 dynamic_filter: exec.dynamic_filter.clone(),
                 fetch: exec.fetch,
@@ -749,6 +753,7 @@ pub struct HashJoinExec {
     pub null_equality: NullEquality,
     /// Flag to indicate if this is a null-aware anti join
     pub null_aware: bool,
+    estimated_rows: Option<usize>,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
     /// Dynamic filter for pushing down to the probe side
@@ -797,6 +802,12 @@ impl EmbeddedProjection for HashJoinExec {
 }
 
 impl HashJoinExec {
+    /// Advisory whole-output cardinality, invariant under input swaps.
+    pub fn with_estimated_rows(mut self, rows: Option<usize>) -> Self {
+        self.estimated_rows = rows;
+        self
+    }
+
     /// Tries to create a new [`HashJoinExec`].
     ///
     /// # Error
@@ -1427,13 +1438,19 @@ impl ExecutionPlan for HashJoinExec {
         // TODO stats: it is not possible in general to know the output size of joins
         // There are some special cases though, for example:
         // - `A LEFT JOIN B ON A.col=B.col` with `COUNT_DISTINCT(B.col)=COUNT(B.col)`
-        let stats = estimate_join_statistics(
+        let mut stats = estimate_join_statistics(
             self.left.partition_statistics(None)?,
             self.right.partition_statistics(None)?,
             &self.on,
             &self.join_type,
             &self.join_schema,
         )?;
+        if let Some(rows) = self.estimated_rows {
+            stats.num_rows = datafusion_common::stats::Precision::Inexact(rows);
+            for col in &mut stats.column_statistics {
+                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
+            }
+        }
         // Project statistics if there is a projection
         let stats = stats.project(self.projection.as_ref());
         // Apply fetch limit to statistics

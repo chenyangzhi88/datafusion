@@ -31,7 +31,10 @@ use datafusion_expr::EmitTo;
 pub mod multi_group_by;
 
 mod row;
+mod short;
 mod single_group_by;
+#[cfg(test)]
+mod tests;
 use datafusion_physical_expr::binary_map::OutputType;
 use multi_group_by::GroupValuesColumn;
 use row::GroupValuesRows;
@@ -200,13 +203,18 @@ pub fn new_group_values(
         }
     }
 
+    let cache =
+        matches!(group_ordering, GroupOrdering::None) && short::supported(&schema);
     if multi_group_by::supported_schema(schema.as_ref()) {
         if matches!(group_ordering, GroupOrdering::None) {
-            Ok(Box::new(GroupValuesColumn::<false>::try_new(schema)?))
+            Ok(short::wrap(
+                GroupValuesColumn::<false>::try_new(schema)?,
+                cache,
+            ))
         } else {
             Ok(Box::new(GroupValuesColumn::<true>::try_new(schema)?))
         }
     } else {
-        Ok(Box::new(GroupValuesRows::try_new(schema)?))
+        Ok(short::wrap(GroupValuesRows::try_new(schema)?, cache))
     }
 }

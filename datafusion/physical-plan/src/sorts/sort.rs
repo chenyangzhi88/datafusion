@@ -229,6 +229,10 @@ struct ExternalSorter {
     // ========================================================================
     /// Unsorted input batches stored in the memory buffer
     in_mem_batches: Vec<RecordBatch>,
+    // Adjacent underfilled inputs not yet packed into a sort run.
+    tail_batches: usize,
+    tail_rows: usize,
+    tail_bytes: usize,
 
     /// During external sorting, in-memory intermediate data will be appended to
     /// this file incrementally. Once finished, this file will be moved to [`Self::finished_spill_files`].
@@ -299,6 +303,9 @@ impl ExternalSorter {
             execution_guard: None,
             schema,
             in_mem_batches: vec![],
+            tail_batches: 0,
+            tail_rows: 0,
+            tail_bytes: 0,
             in_progress_spill_file: None,
             finished_spill_files: vec![],
             expr,
@@ -322,11 +329,66 @@ impl ExternalSorter {
         }
 
         self.reserve_memory_for_merge()?;
-        self.reserve_memory_for_batch_and_maybe_spill(&input)
-            .await?;
-
+        let bytes = get_reserved_bytes_for_record_batch(&input)?;
+        let small = input.num_rows() < self.batch_size
+            && (self.sort_in_place_threshold_bytes == 0
+                || bytes < self.sort_in_place_threshold_bytes);
+        if self.tail_batches != 0
+            && (!small || self.tail_rows >= self.batch_size
+                || (self.sort_in_place_threshold_bytes != 0
+                    && self.tail_bytes >= self.sort_in_place_threshold_bytes))
+            && !self.pack_tail()?
+            && self.runtime.disk_manager.tmp_files_enabled()
+        {
+            self.sort_and_spill_in_mem_batches().await?;
+        }
+        self.reserve_memory_for_batch_and_maybe_spill(bytes).await?;
+        if small {
+            self.tail_batches += 1;
+            self.tail_rows += input.num_rows();
+            self.tail_bytes += bytes;
+        }
         self.in_mem_batches.push(input);
         Ok(())
+    }
+
+    // Reserve a second copy before concatenating. On pressure the original
+    // batches and their reservations are intact for the ordinary spill path.
+    fn pack_tail(&mut self) -> Result<bool> {
+        let count = self.tail_batches;
+        let old = self.tail_bytes;
+        // When ordinary admission fails, the spill path releases its merge
+        // reserve first. Keep the suffix intact for that single retry.
+        let admitted = count < 2 || self.reservation.try_grow(old).is_ok();
+        if !admitted && self.merge_reservation.size() > 0 {
+            return Ok(false);
+        }
+        self.tail_batches = 0;
+        self.tail_bytes = 0;
+        self.tail_rows = 0;
+        if count < 2 {
+            return Ok(true);
+        }
+        if !admitted {
+            return Ok(false);
+        }
+        let first = self.in_mem_batches.len() - count;
+        let Ok(merged) = concat_batches(&self.schema, &self.in_mem_batches[first..]) else {
+            // E.g. distinct dictionaries need not admit one shared index
+            // representation. The original sort runs are still valid.
+            self.reservation.shrink(old);
+            return Ok(true);
+        };
+        let new = get_reserved_bytes_for_record_batch(&merged)?;
+        if new > old && self.reservation.try_grow(new - old).is_err() {
+            drop(merged);
+            self.reservation.shrink(old);
+            return Ok(false);
+        }
+        self.in_mem_batches.truncate(first);
+        self.in_mem_batches.push(merged);
+        self.reservation.shrink(old + old.saturating_sub(new));
+        Ok(true)
     }
 
     fn spilled_before(&self) -> bool {
@@ -351,7 +413,8 @@ impl ExternalSorter {
         // allocation.
         self.merge_reservation.free();
 
-        if self.spilled_before() {
+        let packed = self.pack_tail()?;
+        if self.spilled_before() || (!packed && self.runtime.disk_manager.tmp_files_enabled()) {
             // Sort `in_mem_batches` and spill it first. If there are many
             // `in_mem_batches` and the memory limit is almost reached, merging
             // them with the spilled files at the same time might cause OOM.
@@ -529,6 +592,9 @@ impl ExternalSorter {
         // reserved again for the next spill.
         self.merge_reservation.free();
 
+        // A failed admission here is already on the spill path. Never
+        // recursively spill or demand an additional reservation for it.
+        self.pack_tail()?;
         let mut sorted_stream =
             self.in_mem_sort_stream(self.metrics.baseline.intermediate(), None)?;
         // After `in_mem_sort_stream()` is constructed, all `in_mem_batches` is taken
@@ -800,10 +866,8 @@ impl ExternalSorter {
     /// If memory is scarce, tries to spill current in-memory batches to disk first.
     async fn reserve_memory_for_batch_and_maybe_spill(
         &mut self,
-        input: &RecordBatch,
+        size: usize,
     ) -> Result<()> {
-        let size = get_reserved_bytes_for_record_batch(input)?;
-
         match self.reservation.try_grow(size) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -1442,6 +1506,10 @@ impl ExecutionPlan for SortExec {
         Ok(FilterDescription::new().with_child(child))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/sort.rs"]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {
