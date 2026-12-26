@@ -86,6 +86,12 @@ where
     T: ArrowPrimitiveType + Send,
     F: Fn(&mut T::Native, T::Native) + Send + Sync,
 {
+    fn supports_ordered_batch(&self, input: &ArrayRef) -> bool {
+        // NullState visits the same non-null inputs in index order. The
+        // primitive transition is infallible and never reduces a block.
+        input.data_type() == &self.data_type && input.as_any().is::<PrimitiveArray<T>>()
+    }
+
     fn update_batch(
         &mut self,
         values: &[ArrayRef],

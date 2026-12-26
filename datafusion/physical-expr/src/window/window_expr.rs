@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::PhysicalExpr;
 
-use arrow::array::BooleanArray;
+use arrow::array::{BooleanArray, FixedSizeBinaryBuilder, Float64Builder};
 use arrow::array::{Array, ArrayRef, new_empty_array};
 use arrow::compute::SortOptions;
 use arrow::compute::filter as arrow_filter;
@@ -32,7 +32,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::utils::compare_rows;
 use datafusion_common::{
-    Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, internal_err,
+    Result, ScalarValue, arrow_datafusion_err, internal_err,
 };
 use datafusion_expr::window_state::{
     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
@@ -229,19 +229,13 @@ pub trait AggregateWindowExpr: WindowExpr {
         let field = self.field()?;
         let out_type = field.data_type();
         for (partition_row, partition_batch_state) in partition_batches.iter() {
-            if !window_agg_state.contains_key(partition_row) {
+            let window_state = partition_window_state(window_agg_state, partition_row, || {
                 let accumulator = self.get_accumulator()?;
-                window_agg_state.insert(
-                    partition_row.clone(),
-                    WindowState {
-                        state: WindowAggState::new(out_type)?,
-                        window_fn: WindowFn::Aggregate(accumulator),
-                    },
-                );
-            };
-            let window_state = window_agg_state
-                .get_mut(partition_row)
-                .ok_or_else(|| exec_datafusion_err!("Cannot find state"))?;
+                Ok(WindowState {
+                    state: WindowAggState::new(out_type)?,
+                    window_fn: WindowFn::Aggregate(accumulator),
+                })
+            })?;
             let accumulator = match &mut window_state.window_fn {
                 WindowFn::Aggregate(accumulator) => accumulator,
                 _ => unreachable!(),
@@ -265,6 +259,16 @@ pub trait AggregateWindowExpr: WindowExpr {
                 state.last_calculated_index,
                 !partition_batch_state.is_end,
             )?;
+            if let WindowFrameContext::Range { state: range, .. } = window_frame_ctx {
+                // Before update, calculated + missing is the previous input
+                // length after pruning. FOLLOWING may release many batches
+                // at once, but only keep space for this batch's new rows.
+                let previous = state.last_calculated_index + state.n_row_result_missing;
+                let added = record_batch.num_rows().saturating_sub(previous);
+                if partition_batch_state.is_end || range.ready.capacity() > added {
+                    range.ready = Vec::new();
+                }
+            }
             state.update(&out_col, partition_batch_state)?;
         }
         Ok(())
@@ -331,28 +335,156 @@ pub trait AggregateWindowExpr: WindowExpr {
             .transpose()?
             .map(get_orderby_values);
 
-        // We iterate on each row to perform a running calculation.
         let length = values[0].len();
-        let mut row_wise_results: Vec<ScalarValue> = vec![];
-        let is_causal = self.get_window_frame().is_causal();
-        while idx < length {
-            // Start search from the last_range. This squeezes searched range.
-            let cur_range =
-                window_frame_ctx.calculate_range(&order_bys, last_range, length, idx)?;
-            // Exit if the range is non-causal and extends all the way:
-            if cur_range.end == length
-                && !is_causal
-                && not_end
-                && !is_end_bound_safe(
-                    window_frame_ctx,
-                    &order_bys,
-                    most_recent_row_order_bys.as_deref(),
-                    self.order_by(),
-                    idx,
+        let frame = self.get_window_frame();
+        // Plain ROWS prefixes can continue on an open partition. Pruning
+        // drops old input, but the accumulator retains the entire prefix.
+        if idx < length && last_range.end == idx && filter_mask.is_none()
+            && frame.units == datafusion_expr::WindowFrameUnits::Rows
+            && frame.exclusion.is_none()
+            && matches!(&frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null())
+            && frame.end_bound == WindowFrameBound::CurrentRow
+            && self.as_any().is::<super::PlainAggregateWindowExpr>()
+            && let [input] = values.as_slice()
+            && let Some(column) = accumulator.try_rolling_frames(
+                input, idx..length, None, 0..idx,
+            )?
+        {
+            if column.len() != length - idx || column.data_type() != self.field()?.data_type() {
+                return internal_err!("Window result shape changed");
+            }
+            *last_range = 0..length;
+            return Ok(column);
+        }
+        // A RANGE prefix made of singleton peers has the same transitions
+        // as ROWS. The last peer of an open partition still has to pass the
+        // usual lookahead check. A failed proof leaves the original frontier.
+        if last_range.start == 0 && last_range.end == idx && filter_mask.is_none()
+            && let [input] = values.as_slice()
+            && let Some(plain) = self.as_any().downcast_ref::<super::PlainAggregateWindowExpr>()
+            && matches!(plain.get_aggregate_expr().field().data_type(),
+                arrow::datatypes::DataType::FixedSizeBinary(_)
+                | arrow::datatypes::DataType::Int64 | arrow::datatypes::DataType::Float64)
+            && prefix_ranges(frame, &order_bys, idx)
+                .is_some_and(|ranges| ranges.enumerate().all(|(i, range)| range.end == idx + i + 1))
+        {
+            let ready = if not_end && !frame.is_causal() {
+                is_end_bound_safe(
+                    window_frame_ctx, &order_bys, most_recent_row_order_bys.as_deref(),
+                    self.order_by(), length - 1,
+                ).ok().map(|safe| if safe { length } else { length - 1 })
+            } else {
+                Some(length)
+            };
+            if let Some(end) = ready
+                && let Some(column) = accumulator.try_rolling_frames(
+                    input, idx..end, None, 0..idx,
                 )?
             {
-                break;
+                if column.len() != end - idx || column.data_type() != self.field()?.data_type() {
+                    return internal_err!("Window result shape changed");
+                }
+                *last_range = 0..end;
+                return Ok(column);
             }
+        }
+        // Fixed-width opaque aggregate states (including exact SUM/AVG)
+        // can go straight into one output buffer. Do not retain a Vec and
+        // a separate owned byte allocation per frame until the end of the batch.
+        let mut fixed = None;
+        let mut real = None;
+        let mut row_wise_results: Vec<ScalarValue> = vec![];
+        let mut prefixes = prefix_ranges(self.get_window_frame(), &order_bys, idx);
+        let is_causal = self.get_window_frame().is_causal();
+        // Both execution paths must wait at the same open peer or
+        // FOLLOWING bound. RANGE searches start at the two previous edges.
+        let mut ready_frame = |window_frame_ctx: &mut WindowFrameContext, row, previous: &Range<usize>| -> Result<Option<Range<usize>>> {
+            let range = match prefixes.as_mut().and_then(Iterator::next) {
+                Some(prefix) => prefix,
+                None => window_frame_ctx.calculate_range(&order_bys, previous, length, row)?,
+            };
+            if range.end == length && !is_causal && not_end && !is_end_bound_safe(
+                window_frame_ctx, &order_bys, most_recent_row_order_bys.as_deref(),
+                self.order_by(), row,
+            )? {
+                return Ok(None);
+            }
+            Ok(Some(range))
+        };
+        let mut ready_end = length;
+        if let [value] = values.as_slice()
+            && let Some(sliding) = self.as_any().downcast_ref::<super::SlidingAggregateWindowExpr>()
+            && sliding.can_roll(&order_bys)
+            && !matches!(&frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null())
+        {
+            use datafusion_expr::RollingFrames;
+            if let WindowFrameContext::Rows(_) = window_frame_ctx {
+                // Compute the lookahead cut once. The last output touching
+                // an open FOLLOWING edge still waits for the next batch.
+                let shift = |bound: &WindowFrameBound| match bound {
+                    WindowFrameBound::CurrentRow => Some(0),
+                    WindowFrameBound::Preceding(ScalarValue::UInt64(Some(n))) =>
+                        isize::try_from(*n).ok().map(|x| -x),
+                    WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) =>
+                        isize::try_from(*n).ok(),
+                    _ => None,
+                };
+                if let (Some(left), Some(right)) = (shift(&frame.start_bound), shift(&frame.end_bound))
+                    && left <= right
+                {
+                    if not_end && !is_causal && right > 0 {
+                        ready_end = length.saturating_sub(right as usize + 1);
+                    }
+                    if let Some(frames) = RollingFrames::fixed(idx..ready_end, length, left, right)
+                        && let Some(out) = sliding.rolling_frames(
+                            value, accumulator.as_mut(), last_range, idx..ready_end, frames,
+                        )?
+                    {
+                        return Ok(out);
+                    }
+                }
+            } else if let WindowFrameContext::Range { state, .. } = window_frame_ctx {
+                let mut ranges = std::mem::take(&mut state.ready);
+                let mut previous = last_range.clone();
+                for row in idx..length {
+                    if (row - idx) & 1023 == 0 {
+                        accumulator.rolling_checkpoint()?;
+                    }
+                    match ready_frame(window_frame_ctx, row, &previous) {
+                        Ok(Some(range)) => {
+                            previous = range.clone();
+                            if ranges.len() == ranges.capacity() {
+                                // Never reserve more than this input can emit.
+                                let step = ranges.len().max(64).min(length - row);
+                                ranges.reserve_exact(step);
+                            }
+                            ranges.push(range);
+                        }
+                        Ok(None) => {
+                            ready_end = row;
+                            break;
+                        }
+                        // Re-evaluate from the original cursor: an earlier
+                        // transition may itself fail before this offset.
+                        Err(_) => break,
+                    }
+                }
+                let out = if let Some(frames) = RollingFrames::ranges(idx..ready_end, length, &ranges) {
+                    sliding.rolling_frames(value, accumulator.as_mut(), last_range, idx..ready_end, frames)?
+                } else {
+                    None
+                };
+                ranges.clear();
+                if let WindowFrameContext::Range { state, .. } = window_frame_ctx {
+                    state.ready = ranges;
+                }
+                if let Some(out) = out {
+                    return Ok(out);
+                }
+            }
+        }
+        while idx < ready_end {
+            let Some(cur_range) = ready_frame(window_frame_ctx, idx, last_range)? else { break };
             let value = self.get_aggregate_result_inside_range(
                 last_range,
                 &cur_range,
@@ -362,18 +494,93 @@ pub trait AggregateWindowExpr: WindowExpr {
             )?;
             // Update last range
             *last_range = cur_range;
-            row_wise_results.push(value);
+            let ready = || {
+                if not_end && !is_causal {
+                    last_range.end.saturating_sub(idx).min(length - idx)
+                } else {
+                    length - idx
+                }
+            };
+            match value {
+                ScalarValue::Float64(v) if row_wise_results.is_empty() && fixed.is_none() => {
+                    // Preserve the accumulator's bits, including NaNs and signed zero.
+                    real.get_or_insert_with(|| Float64Builder::with_capacity(ready()))
+                        .append_option(v);
+                }
+                ScalarValue::FixedSizeBinary(width, bytes)
+                    if row_wise_results.is_empty() && real.is_none() =>
+                {
+                    let builder = fixed.get_or_insert_with(|| {
+                        FixedSizeBinaryBuilder::with_capacity(ready(), width)
+                    });
+                    if let Some(bytes) = bytes {
+                        builder.append_value(bytes)?;
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                _ if fixed.is_some() => return internal_err!("Window output type changed"),
+                value => {
+                    // A UDAF can return an untyped NULL or a different
+                    // scalar. Preserve iter_to_array's error and timing.
+                    if let Some(mut builder) = real.take() {
+                        row_wise_results.extend(builder.finish().iter().map(ScalarValue::Float64));
+                    }
+                    row_wise_results.push(value);
+                }
+            }
             idx += 1;
         }
 
-        if row_wise_results.is_empty() {
-            let field = self.field()?;
-            let out_type = field.data_type();
-            Ok(new_empty_array(out_type))
+        if let Some(mut builder) = fixed {
+            Ok(Arc::new(builder.finish()))
+        } else if let Some(mut builder) = real {
+            Ok(Arc::new(builder.finish()))
+        } else if row_wise_results.is_empty() {
+            Ok(new_empty_array(self.field()?.data_type()))
         } else {
             ScalarValue::iter_to_array(row_wise_results)
         }
     }
+}
+
+/// For sorted, exact keys the end of a cumulative RANGE is the first
+/// non-peer. Compare adjacent rows in the original arrays, once per edge.
+/// The caller still decides whether the last peer group is complete.
+pub(super) fn prefix_ranges(
+    frame: &WindowFrame,
+    keys: &[ArrayRef],
+    start: usize,
+) -> Option<impl Iterator<Item = Range<usize>> + use<>> {
+    use arrow::datatypes::DataType;
+    let len = keys.first()?.len();
+    if frame.units != datafusion_expr::WindowFrameUnits::Range
+        || !matches!(&frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null())
+        || frame.exclusion.is_some()
+        || frame.end_bound != WindowFrameBound::CurrentRow
+        || len.saturating_sub(start) < 2
+    {
+        return None;
+    }
+    let equal = keys.iter().map(|key| {
+        if !key.data_type().is_integer()
+            && !matches!(key.data_type(), DataType::Date32 | DataType::Date64
+                | DataType::Decimal128(..) | DataType::Decimal256(..))
+        {
+            return None;
+        }
+        arrow::array::make_comparator(key.as_ref(), key.as_ref(), SortOptions::default()).ok()
+    }).collect::<Option<Vec<_>>>()?;
+    let mut end = start;
+    Some((start..len).map(move |index| {
+        if index == end {
+            end += 1;
+            while end < len && equal.iter().all(|cmp| cmp(end - 1, end).is_eq()) {
+                end += 1;
+            }
+        }
+        0..end
+    }))
 }
 
 /// Filters a single array with the provided boolean mask.
@@ -630,10 +837,30 @@ pub struct WindowState {
     pub state: WindowAggState,
     pub window_fn: WindowFn,
 }
-pub type PartitionWindowAggStates = IndexMap<PartitionKey, WindowState>;
+pub type PartitionWindowAggStates = IndexMap<PartitionKey, WindowState, ahash::RandomState>;
+
+/// Probe with the borrowed key and reuse its hash on insertion. Continuing
+/// partitions need neither a key clone nor a new accumulator/evaluator.
+pub(super) fn partition_window_state<'a>(
+    states: &'a mut PartitionWindowAggStates,
+    key: &PartitionKey,
+    create: impl FnOnce() -> Result<WindowState>,
+) -> Result<&'a mut WindowState> {
+    use indexmap::map::{RawEntryApiV1, raw_entry_v1::RawEntryMut};
+    use std::hash::BuildHasher;
+
+    let hash = states.hasher().hash_one(key);
+    match states.raw_entry_mut_v1().from_key_hashed_nocheck(hash, key) {
+        RawEntryMut::Occupied(entry) => Ok(entry.into_mut()),
+        RawEntryMut::Vacant(entry) => {
+            let state = create()?;
+            Ok(entry.insert_hashed_nocheck(hash, key.clone(), state).1)
+        }
+    }
+}
 
 /// The IndexMap (i.e. an ordered HashMap) where record batches are separated for each partition.
-pub type PartitionBatches = IndexMap<PartitionKey, PartitionBatchState>;
+pub type PartitionBatches = IndexMap<PartitionKey, PartitionBatchState, ahash::RandomState>;
 
 #[cfg(test)]
 mod tests {

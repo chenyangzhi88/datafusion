@@ -41,12 +41,13 @@ use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
 use crate::joins::utils::{JoinFilter, compare_join_arrays};
 use crate::metrics::RecordOutput;
 use crate::spill::spill_manager::SpillManager;
+use crate::spill::task::SpillTask;
 use crate::{PhysicalExpr, RecordBatchStream, SendableRecordBatchStream};
 
 use arrow::array::{types::UInt64Type, *};
 use arrow::compute::{
     self, BatchCoalescer, SortOptions, concat_batches, filter_record_batch, is_not_null,
-    take, take_arrays,
+    take_arrays,
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use arrow::ipc::reader::StreamReader;
@@ -90,8 +91,9 @@ pub(super) enum StreamedState {
 }
 
 /// State of buffered data stream
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum BufferedState {
+    Spilling(SpillTask<BufferedBatch>),
     /// Init polling
     Init,
     /// Polling first row in the next batch
@@ -540,7 +542,7 @@ impl Stream for SortMergeJoinStream {
                     let streamed_exhausted =
                         self.streamed_state == StreamedState::Exhausted;
                     let buffered_exhausted =
-                        self.buffered_state == BufferedState::Exhausted;
+                        matches!(self.buffered_state, BufferedState::Exhausted);
                     self.state = if streamed_exhausted && buffered_exhausted {
                         SortMergeJoinState::Exhausted
                     } else {
@@ -583,8 +585,7 @@ impl Stream for SortMergeJoinStream {
                         }
                     }
 
-                    if ![BufferedState::Exhausted, BufferedState::Ready]
-                        .contains(&self.buffered_state)
+                    if !matches!(self.buffered_state, BufferedState::Exhausted | BufferedState::Ready)
                     {
                         match self.poll_buffered_batches(cx)? {
                             Poll::Ready(_) => {}
@@ -594,7 +595,7 @@ impl Stream for SortMergeJoinStream {
                     let streamed_exhausted =
                         self.streamed_state == StreamedState::Exhausted;
                     let buffered_exhausted =
-                        self.buffered_state == BufferedState::Exhausted;
+                        matches!(self.buffered_state, BufferedState::Exhausted);
                     if streamed_exhausted && buffered_exhausted {
                         self.state = SortMergeJoinState::Exhausted;
                         continue;
@@ -896,23 +897,20 @@ impl SortMergeJoinStream {
                 Ok(())
             }
             Err(_) if self.runtime_env.disk_manager.tmp_files_enabled() => {
-                // Spill buffered batch to disk
-
-                match buffered_batch.batch {
-                    BufferedBatchState::InMemory(batch) => {
-                        let spill_file = self
-                            .spill_manager
-                            .spill_record_batch_and_finish(
-                                &[batch],
-                                "sort_merge_join_buffered_spill",
-                            )?
-                            .unwrap(); // Operation only return None if no batches are spilled, here we ensure that at least one batch is spilled
-
-                        buffered_batch.batch = BufferedBatchState::Spilled(spill_file);
-                        Ok(())
-                    }
-                    _ => internal_err!("Buffered batch has empty body"),
-                }
+                let manager = self.spill_manager.clone();
+                self.buffered_state = BufferedState::Spilling(SpillTask::spawn(move || {
+                    let BufferedBatchState::InMemory(batch) = buffered_batch.batch else {
+                        return internal_err!("Buffered batch has empty body");
+                    };
+                    let Some(file) = manager.spill_record_batch_and_finish(
+                        &[batch], "sort_merge_join_buffered_spill",
+                    )? else {
+                        return internal_err!("Missing buffered join spill file");
+                    };
+                    buffered_batch.batch = BufferedBatchState::Spilled(file);
+                    Ok(buffered_batch)
+                }));
+                return Ok(());
             }
             Err(e) => exec_err!("{}. Disk spilling disabled.", e.message()),
         }?;
@@ -924,7 +922,18 @@ impl SortMergeJoinStream {
     /// Poll next buffered batches
     fn poll_buffered_batches(&mut self, cx: &mut Context) -> Poll<Option<Result<()>>> {
         loop {
-            match &self.buffered_state {
+            match &mut self.buffered_state {
+                BufferedState::Spilling(task) => {
+                    let result = futures::ready!(Pin::new(task).poll(cx));
+                    if result.is_err() {
+                        // A completed task cannot be polled again, and the
+                        // first failed spill leaves no tail for PollingRest.
+                        self.buffered_state = BufferedState::Exhausted;
+                        self.state = SortMergeJoinState::Exhausted;
+                    }
+                    self.buffered_data.batches.push_back(result?);
+                    self.buffered_state = BufferedState::PollingRest;
+                }
                 BufferedState::Init => {
                     // pop previous buffered batches
                     while !self.buffered_data.batches.is_empty() {
@@ -969,8 +978,8 @@ impl SortMergeJoinStream {
                             let buffered_batch =
                                 BufferedBatch::new(batch, 0..1, &self.on_buffered);
 
-                            self.allocate_reservation(buffered_batch)?;
                             self.buffered_state = BufferedState::PollingRest;
+                            self.allocate_reservation(buffered_batch)?;
                         }
                     }
                 },
@@ -1668,19 +1677,30 @@ fn fetch_right_columns_from_batch_by_idxs(
         }
         // If the batch was spilled to disk, less likely
         BufferedBatchState::Spilled(spill_file) => {
-            let mut buffered_cols: Vec<ArrayRef> =
-                Vec::with_capacity(buffered_indices.len());
-
             let file = BufReader::new(File::open(spill_file.path())?);
-            let reader = StreamReader::try_new(file, None)?;
-
-            for batch in reader {
-                batch?.columns().iter().for_each(|column| {
-                    buffered_cols.extend(take(column, &buffered_indices, None))
-                });
+            let mut reader = StreamReader::try_new(file, None)?;
+            let Some(first) = reader.next().transpose()? else {
+                return internal_err!("Missing buffered join batch");
+            };
+            if first.num_rows() == buffered_batch.num_rows {
+                return Ok(take_arrays(first.columns(), buffered_indices, None)?);
             }
-
-            Ok(buffered_cols)
+            // Indices (including nulls and repeats) address the original
+            // buffered batch, not individual view-compaction fragments.
+            let mut parts = BatchCoalescer::new(first.schema(), buffered_batch.num_rows)
+                .with_biggest_coalesce_batch_size(Some(buffered_batch.num_rows));
+            parts.push_batch(first)?;
+            for part in reader {
+                parts.push_batch(part?)?;
+            }
+            parts.finish_buffered_batch()?;
+            let Some(batch) = parts.next_completed_batch() else {
+                return internal_err!("Empty buffered join fragments");
+            };
+            if batch.num_rows() != buffered_batch.num_rows || parts.next_completed_batch().is_some() {
+                return internal_err!("Buffered join fragments changed row count");
+            }
+            Ok(take_arrays(batch.columns(), buffered_indices, None)?)
         }
     }
 }

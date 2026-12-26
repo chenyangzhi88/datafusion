@@ -35,6 +35,26 @@ use datafusion_execution::memory_pool::MemoryReservation;
 pub trait CursorValues {
     fn len(&self) -> usize;
 
+    /// Only normalized rows need to prepare a new comparison key.
+    #[inline]
+    fn advance_to(&mut self, _index: usize) {}
+
+    // Only the final round-robin match needs equality first. Keep that
+    // shortcut for the specialized single-column cursors.
+    #[inline]
+    fn current_order(l: &Self, i: usize, r: &Self, j: usize, tie: bool) -> Ordering {
+        if !tie {
+            return Self::compare(l, i, r, j);
+        }
+        if Self::eq(l, i, r, j) {
+            Ordering::Equal
+        } else if Self::compare(l, i, r, j).is_gt() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    }
+
     /// Returns true if `l[l_idx] == r[r_idx]`
     fn eq(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> bool;
 
@@ -94,10 +114,32 @@ impl<T: CursorValues> Cursor<T> {
     }
 
     /// Advance the cursor, returning the previous row index
+    #[cfg(test)]
     pub fn advance(&mut self) -> usize {
         let t = self.offset;
-        self.offset += 1;
+        self.advance_by(1);
         t
+    }
+
+    #[inline]
+    pub(super) fn advance_by(&mut self, rows: usize) {
+        self.offset += rows;
+        self.values.advance_to(self.offset);
+    }
+
+    #[inline]
+    pub(super) fn remaining(&self) -> usize {
+        self.values.len() - self.offset
+    }
+
+    /// Look ahead without disturbing a cached current row.
+    pub(super) fn strictly_before(&self, rows: usize, other: &Self) -> bool {
+        T::compare(&self.values, self.offset + rows - 1, &other.values, other.offset).is_lt()
+    }
+
+    #[inline]
+    pub(super) fn order_for_tie(&self, other: &Self) -> Ordering {
+        T::current_order(&self.values, self.offset, &other.values, other.offset, true)
     }
 
     pub fn is_eq_to_prev_one(&self, prev_cursor: Option<&Cursor<T>>) -> bool {
@@ -143,7 +185,7 @@ impl<T: CursorValues> PartialOrd for Cursor<T> {
 
 impl<T: CursorValues> Ord for Cursor<T> {
     fn cmp(&self, other: &Self) -> Ordering {
-        T::compare(&self.values, self.offset, &other.values, other.offset)
+        T::current_order(&self.values, self.offset, &other.values, other.offset, false)
     }
 }
 
@@ -152,6 +194,10 @@ impl<T: CursorValues> Ord for Cursor<T> {
 /// Used for sorting when there are multiple columns in the sort key
 #[derive(Debug)]
 pub struct RowValues {
+    // Inline, independent of batch length. Four words cover a nullable
+    // Decimal128 + Int64, including the low bytes of both coefficients.
+    head: [u64; 4],
+    length: usize,
     rows: Arc<Rows>,
 
     /// Tracks for the memory used by in the `Rows` of this
@@ -172,20 +218,37 @@ impl RowValues {
             "memory reservation mismatch"
         );
         assert!(rows.num_rows() > 0);
-        Self {
+        let mut values = Self {
+            head: [0; 4],
+            length: 0,
             rows,
             _reservation: reservation,
-        }
+        };
+        values.advance_to(0);
+        values
     }
 }
 
 impl CursorValues for RowValues {
+    #[inline]
+    fn advance_to(&mut self, index: usize) {
+        if index < self.rows.num_rows() {
+            let row = self.rows.row(index);
+            let bytes = row.as_ref();
+            let mut words = [[0_u8; 8]; 4];
+            let n = bytes.len().min(32);
+            words.as_flattened_mut()[..n].copy_from_slice(&bytes[..n]);
+            self.head = words.map(u64::from_be_bytes);
+            self.length = bytes.len();
+        }
+    }
+
     fn len(&self) -> usize {
         self.rows.num_rows()
     }
 
     fn eq(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> bool {
-        l.rows.row(l_idx) == r.rows.row(r_idx)
+        Self::compare(l, l_idx, r, r_idx).is_eq()
     }
 
     fn eq_to_previous(cursor: &Self, idx: usize) -> bool {
@@ -195,6 +258,22 @@ impl CursorValues for RowValues {
 
     fn compare(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> Ordering {
         l.rows.row(l_idx).cmp(&r.rows.row(r_idx))
+    }
+
+    #[inline]
+    fn current_order(l: &Self, i: usize, r: &Self, j: usize, _tie: bool) -> Ordering {
+        for word in 0..4 {
+            let order = l.head[word].cmp(&r.head[word]);
+            if !order.is_eq() {
+                return order;
+            }
+        }
+        // Unsigned zero padding cannot reverse a strict prefix. When
+        // the padding ties real zero bytes, the shorter key sorts first.
+        if l.length.min(r.length) <= 32 {
+            return l.length.cmp(&r.length);
+        }
+        Self::compare(l, i, r, j)
     }
 }
 

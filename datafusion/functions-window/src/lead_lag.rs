@@ -381,20 +381,26 @@ static NULL_FIELD: LazyLock<FieldRef> =
 ///
 /// Otherwise, returns the expression field unchanged.
 fn parse_expr_field(input_fields: &[FieldRef]) -> Result<FieldRef> {
+    let field = shift_field(input_fields);
+    Ok(if field.is_nullable() {
+        Arc::clone(field)
+    } else {
+        field.as_ref().clone().with_nullable(true).into()
+    })
+}
+
+// Default parsing only needs the type. Do not clone the presentation
+// metadata for every partition just to make the result nullable.
+fn shift_field(input_fields: &[FieldRef]) -> &FieldRef {
     assert!(!input_fields.is_empty());
     let expr_field = input_fields.first().unwrap_or(&NULL_FIELD);
 
     // Handles the most common case where NULL is unexpected
     if !expr_field.data_type().is_null() {
-        return Ok(expr_field.as_ref().clone().with_nullable(true).into());
+        return expr_field;
     }
 
-    let default_value_field = input_fields.get(2).unwrap_or(&NULL_FIELD);
-    Ok(default_value_field
-        .as_ref()
-        .clone()
-        .with_nullable(true)
-        .into())
+    input_fields.get(2).unwrap_or(&NULL_FIELD)
 }
 
 /// Handles type coercion and null value refinement for default value
@@ -403,7 +409,7 @@ fn parse_default_value(
     input_exprs: &[Arc<dyn PhysicalExpr>],
     input_types: &[FieldRef],
 ) -> Result<ScalarValue> {
-    let expr_field = parse_expr_field(input_types)?;
+    let expr_field = shift_field(input_types);
     let unparsed = input_exprs
         .get(2)
         .and_then(|expr| expr.as_any().downcast_ref::<expressions::Literal>())
@@ -486,6 +492,27 @@ fn evaluate_all_with_ignore_null(
     let new_array = new_array_results?;
     ScalarValue::iter_to_array(new_array)
 }
+
+fn shift_primitive<T: arrow::datatypes::ArrowPrimitiveType>(
+    array: &arrow::array::PrimitiveArray<T>,
+    start: usize,
+    length: usize,
+) -> ArrayRef {
+    use arrow::array::{Array, PrimitiveBuilder};
+
+    let mut result = PrimitiveBuilder::<T>::with_capacity(array.len())
+        .with_data_type(array.data_type().clone());
+    let padding = array.len() - length;
+    if start == 0 {
+        result.append_nulls(padding);
+    }
+    result.append_slice(&array.values()[start..start + length]);
+    if start != 0 {
+        result.append_nulls(padding);
+    }
+    Arc::new(result.finish())
+}
+
 // TODO: change the original arrow::compute::kernels::window::shift impl to support an optional default value
 fn shift_with_default_value(
     array: &ArrayRef,
@@ -505,6 +532,15 @@ fn shift_with_default_value(
     } else {
         let slice_offset = (-offset).clamp(0, value_len) as usize;
         let length = array.len() - offset.unsigned_abs() as usize;
+        if defaults.is_none() && default_value.is_null() && array.null_count() == 0 {
+            // A single copy with null padding instead of constructing a
+            // separate default array and concatenating two one-use arrays.
+            let input = array.as_ref();
+            arrow::downcast_primitive_array! {
+                input => return Ok(shift_primitive(input, slice_offset, length)),
+                _ => {}
+            }
+        }
         let slice = array.slice(slice_offset, length);
 
         // Generate array with remaining `null` items

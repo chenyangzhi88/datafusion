@@ -150,7 +150,18 @@ struct Transition {
     sum: i64,
 }
 impl Accumulator for Transition {
+    fn supports_ordered_batch(&self, _: &ArrayRef) -> bool {
+        self.fail.is_none()
+    }
+
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values[0].len() > 1 {
+            assert!(self.fail.is_none());
+            self.events.lock().unwrap().push(format!("{}:batch", self.label));
+            let values = values[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            self.sum += values.iter().flatten().sum::<i64>();
+            return Ok(());
+        }
         assert_eq!(values[0].len(), 1);
         let ScalarValue::Int64(Some(value)) = ScalarValue::try_from_array(&values[0], 0)?
         else {
@@ -330,4 +341,37 @@ fn ordered_argument_binding_budget_refusal_precedes_all_getters_and_transitions(
     );
     assert!(events.lock().unwrap().is_empty());
     assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn direct_columns_preflight_all_transitions_before_updating_any() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let arg: Arc<dyn PhysicalExpr> = Arc::new(Column::new("v", 0));
+    let expressions = vec![vec![Arc::clone(&arg)], vec![arg]];
+    let options = Arc::new(datafusion_common::config::ConfigOptions::default());
+    for (rows, failure, budget) in [
+        (3, None, 1024), (0, None, 0), (3, Some(2), 1024), (3, None, 0),
+    ] {
+        events.lock().unwrap().clear();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
+        let memory = MemoryConsumer::new("ordered preflight").register(&pool);
+        let mut states = vec![state("a", None, &events), state("b", failure, &events)];
+        let updated = aggregate_batch_ordered(
+            &batch().slice(0, rows), &mut states, &expressions, &[vec![None], vec![None]],
+            &[None, None], &[None, None], &options, &memory, None,
+        ).await;
+        assert_eq!(pool.reserved(), 0);
+        let observed = events.lock().unwrap();
+        if failure.is_some() {
+            assert!(updated.unwrap_err().to_string().contains("transition failure 2"));
+            assert_eq!(*observed, ["a:1", "b:1", "a:2", "b:2"]);
+        } else if rows == 0 || budget == 0 {
+            assert!(observed.is_empty());
+            assert_eq!(updated.is_ok(), rows == 0);
+        } else {
+            updated.unwrap();
+            assert_eq!(*observed, ["a:batch", "b:batch"]);
+            assert_eq!(states[0].evaluate().unwrap(), ScalarValue::Int64(Some(6)));
+        }
+    }
 }

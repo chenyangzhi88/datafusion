@@ -17,6 +17,8 @@
 
 //! TopK: Combination of Sort / LIMIT
 
+mod text;
+
 use arrow::{
     array::{Array, AsArray},
     compute::{FilterBuilder, interleave_record_batch, prep_null_mask_filter},
@@ -43,7 +45,7 @@ use datafusion_execution::{
 };
 use datafusion_physical_expr::{
     PhysicalExpr,
-    expressions::{BinaryExpr, DynamicFilterPhysicalExpr, is_not_null, is_null, lit},
+    expressions::{BinaryExpr, DynamicFilterPhysicalExpr, Literal, is_not_null, is_null, lit},
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use parking_lot::RwLock;
@@ -140,6 +142,8 @@ pub struct TopKDynamicFilters {
     /// This is shared across all partitions and is updated by any of them.
     /// Stored as row bytes for efficient comparison.
     threshold_row: Option<Vec<u8>>,
+    // Share the predicate's first literal, before Arrow row encoding.
+    first_binary: Option<Arc<Literal>>,
     /// The expression used to evaluate the dynamic filter
     /// Only updated when lock held for the duration of the update
     expr: Arc<DynamicFilterPhysicalExpr>,
@@ -150,6 +154,7 @@ impl TopKDynamicFilters {
     pub fn new(expr: Arc<DynamicFilterPhysicalExpr>) -> Self {
         Self {
             threshold_row: None,
+            first_binary: None,
             expr,
         }
     }
@@ -231,16 +236,21 @@ impl TopK {
     /// Insert `batch`, remembering if any of its values are among
     /// the top k seen so far.
     #[expect(clippy::needless_pass_by_value)]
-    pub fn insert_batch(&mut self, batch: RecordBatch) -> Result<()> {
+    pub fn insert_batch(&mut self, original: RecordBatch) -> Result<()> {
         // Updates on drop
         let baseline = self.metrics.baseline.clone();
         let _timer = baseline.elapsed_compute().timer();
 
+        let candidates = self.binary_candidates(&original)?;
+        let batch = candidates.as_ref().map_or(&original, |(batch, _)| batch);
+        if candidates.is_some() && batch.num_rows() == 0 {
+            return Ok(());
+        }
         let mut sort_keys: Vec<ArrayRef> = self
             .expr
             .iter()
             .map(|expr| {
-                let value = expr.expr.evaluate(&batch)?;
+                let value = expr.expr.evaluate(batch)?;
                 value.into_array(batch.num_rows())
             })
             .collect::<Result<Vec<_>>>()?;
@@ -249,17 +259,39 @@ impl TopK {
 
         // If a filter is provided, update it with the new rows
         let filter = self.filter.read().expr.current()?;
-        let filtered = filter.evaluate(&batch)?;
+        let filtered = filter.evaluate(batch)?;
         let num_rows = batch.num_rows();
         let array = filtered.into_array(num_rows)?;
         let mut filter = array.as_boolean().clone();
-        let true_count = filter.true_count();
+        let mut true_count = filter.true_count();
         if true_count == 0 {
             // nothing to filter, so no need to update
             return Ok(());
         }
+        let mut retained = None;
+        let mut prefix_scratch = None;
+        if let Some(column) = self.direct_text_key(&sort_keys, num_rows) {
+            if true_count == num_rows && self.heap.inner.is_empty() {
+                if sort_keys.len() > 1 {
+                    prefix_scratch = self.reserve_prefix_filter(&sort_keys, num_rows);
+                }
+                if sort_keys.len() == 1 || prefix_scratch.is_some() {
+                    filter = self.initial_text_candidates(&sort_keys[0])?;
+                    true_count = filter.true_count();
+                }
+            }
+            // For sparse candidates retain only the selected payload. The
+            // prefix check still uses the original batch's actual last row.
+            // With secondary keys the existing multi-key filter below
+            // preserves their common row indices and the original payload.
+            if sort_keys.len() == 1 && true_count <= num_rows / 8 {
+                let candidates = arrow::compute::filter_record_batch(batch, &filter)?;
+                sort_keys[0] = Arc::clone(candidates.column(column));
+                retained = Some(candidates);
+            }
+        }
         // only update the keys / rows if the filter does not match all rows
-        if true_count < num_rows {
+        if retained.is_none() && true_count < num_rows {
             // Indices in `set_indices` should be correct if filter contains nulls
             // So we prepare the filter here. Note this is also done in the `FilterBuilder`
             // so there is no overhead to do this here.
@@ -285,7 +317,7 @@ impl TopK {
         rows.clear();
         self.row_converter.append(rows, &sort_keys)?;
 
-        let mut batch_entry = self.heap.register_batch(batch.clone());
+        let mut batch_entry = self.heap.register_batch(retained.unwrap_or_else(|| batch.clone()));
 
         let replacements = match selected_rows {
             Some(filter) => {
@@ -294,6 +326,8 @@ impl TopK {
             None => self.find_new_topk_items(0..sort_keys[0].len(), &mut batch_entry),
         };
 
+        drop(sort_keys);
+        drop(prefix_scratch);
         if replacements > 0 {
             self.metrics.row_replacements.add(replacements);
 
@@ -303,12 +337,13 @@ impl TopK {
             self.heap.maybe_compact()?;
 
             // update memory reservation
+            drop(candidates);
             self.reservation.try_resize(self.size())?;
 
             // flag the topK as finished if we know that all
             // subsequent batches are guaranteed to be greater (by byte order, after row conversion) than the top K,
             // which means the top K won't change and the computation can be finished early.
-            self.attempt_early_completion(&batch)?;
+            self.attempt_early_completion(&original)?;
 
             // update the filter representation of our TopK heap
             self.update_filter()?;
@@ -382,7 +417,8 @@ impl TopK {
         };
 
         // Build the filter expression OUTSIDE any synchronization
-        let predicate = Self::build_filter_expression(&self.expr, &thresholds)?;
+        let mut first_binary = None;
+        let predicate = Self::build_filter_expression(&self.expr, &thresholds, &mut first_binary)?;
         let new_threshold = new_threshold_row.to_vec();
 
         // update the threshold. Since there was a lock gap, we must check if it is still the best
@@ -417,6 +453,7 @@ impl TopK {
         {
             filter.expr.update(pred)?;
         }
+        filter.first_binary = first_binary;
 
         Ok(())
     }
@@ -426,6 +463,7 @@ impl TopK {
     fn build_filter_expression(
         sort_exprs: &[PhysicalSortExpr],
         thresholds: &[ScalarValue],
+        first_binary: &mut Option<Arc<Literal>>,
     ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
         // Create filter expressions for each threshold
         let mut filters: Vec<Arc<dyn PhysicalExpr>> =
@@ -444,10 +482,14 @@ impl TopK {
 
             let value_null = value.is_null();
 
+            let literal = Arc::new(Literal::new(value.clone()));
+            if filters.is_empty() && matches!(value, ScalarValue::Binary(_)) {
+                *first_binary = Some(Arc::clone(&literal));
+            }
             let comparison = Arc::new(BinaryExpr::new(
                 Arc::clone(&sort_expr.expr),
                 op,
-                lit(value.clone()),
+                Arc::clone(&literal) as Arc<dyn PhysicalExpr>,
             ));
 
             let comparison_with_null = match (sort_expr.options.nulls_first, value_null) {
@@ -467,7 +509,7 @@ impl TopK {
             let mut eq_expr = Arc::new(BinaryExpr::new(
                 Arc::clone(&sort_expr.expr),
                 Operator::Eq,
-                lit(value.clone()),
+                literal,
             ));
 
             if value_null {
@@ -1243,3 +1285,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod batch_tests;

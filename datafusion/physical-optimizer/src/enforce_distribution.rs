@@ -1353,7 +1353,43 @@ pub fn ensure_distribution(
                     .equivalence_properties()
                     .ordering_satisfy_requirement(sort_req.clone())?;
 
-                if (!ordering_satisfied || !order_preserving_variants_desirable) && child.data {
+                // A global window already needs a single stream. Keep just
+                // the merge of naturally ordered inputs, never an exchange
+                // that would need to preserve order for this optimization.
+                let global_merge = || {
+                    use datafusion_physical_plan::streaming::StreamingTableExec;
+                    let windows = if let Some(w) = plan.as_any().downcast_ref::<WindowAggExec>() {
+                        w.window_expr()
+                    } else if let Some(w) = plan.as_any().downcast_ref::<BoundedWindowAggExec>() {
+                        w.window_expr()
+                    } else {
+                        return false;
+                    };
+                    if !child.plan.as_any().is::<SortPreservingMergeExec>()
+                        || windows.iter().any(|w| !w.partition_by().is_empty())
+                    {
+                        return false;
+                    }
+                    // The distribution tracker also marks leaves as changed.
+                    // Verify the actual path below the merge instead.
+                    let [source] = child.children.as_slice() else { return false };
+                    let mut input = source;
+                    loop {
+                        let node = input.plan.as_any();
+                        if node.is::<StreamingTableExec>() { return true; }
+                        let [next] = input.children.as_slice() else { return false };
+                        if input.plan.maintains_input_order().first() != Some(&true)
+                            || node.is::<RepartitionExec>()
+                            || node.is::<SortPreservingMergeExec>()
+                        {
+                            return false;
+                        }
+                        input = next;
+                    }
+                };
+                if child.data && (!ordering_satisfied
+                    || (!order_preserving_variants_desirable && !global_merge()))
+                {
                     child = replace_order_preserving_variants(child)?;
                     // If ordering requirements were satisfied before repartitioning,
                     // make sure ordering requirements are still satisfied after.

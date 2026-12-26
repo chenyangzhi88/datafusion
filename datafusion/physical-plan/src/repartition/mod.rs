@@ -133,9 +133,8 @@ enum RepartitionBatch {
     Memory(RecordBatch),
     /// Marker indicating a batch was spilled to the partition's SpillPool.
     /// The actual batch can be retrieved by reading from the SpillPoolStream.
-    /// This variant contains no data itself - it's just a signal to the reader
-    /// to fetch the next batch from the spill stream.
-    Spilled,
+    /// Number of consecutive IPC batches produced by the write.
+    Spilled(usize),
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
@@ -576,7 +575,13 @@ impl BatchPartitioner {
                     let arrays =
                         evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
 
-                    hash_buffer.clear();
+                    // The first dense primitive integer overwrites every hash.
+                    // Nullable keys still need the initial zero for NULL rows.
+                    if !arrays.first().is_some_and(|a| {
+                        a.data_type().is_integer() && a.null_count() == 0
+                    }) {
+                        hash_buffer.clear();
+                    }
                     hash_buffer.resize(batch.num_rows(), 0);
 
                     create_hashes(
@@ -587,8 +592,15 @@ impl BatchPartitioner {
 
                     indices.iter_mut().for_each(|v| v.clear());
 
-                    for (index, hash) in hash_buffer.iter().enumerate() {
-                        indices[(*hash % *partitions as u64) as usize].push(index as u32);
+                    if partitions.is_power_of_two() {
+                        let mask = *partitions - 1;
+                        for (index, hash) in hash_buffer.iter().enumerate() {
+                            indices[*hash as usize & mask].push(index as u32);
+                        }
+                    } else {
+                        for (index, hash) in hash_buffer.iter().enumerate() {
+                            indices[(*hash % *partitions as u64) as usize].push(index as u32);
+                        }
                     }
 
                     // Finished building index-arrays for output partitions
@@ -1380,8 +1392,10 @@ impl RepartitionExec {
                 let timer = metrics.send_time[partition].timer();
                 // if there is still a receiver, send to it
                 if let Some(channel) = output_channels.get_mut(&partition) {
+                    // Never hold the shared reservation lock while awaiting file I/O.
+                    let admission = channel.reservation.lock().try_grow(size);
                     let (batch_to_send, is_memory_batch) =
-                        match channel.reservation.lock().try_grow(size) {
+                        match admission {
                             Ok(_) => {
                                 // Memory available - send in-memory batch
                                 (RepartitionBatch::Memory(batch), true)
@@ -1389,9 +1403,9 @@ impl RepartitionExec {
                             Err(_) => {
                                 // We're memory limited - spill to SpillPool
                                 // SpillPool handles file handle reuse and rotation
-                                channel.spill_writer.push_batch(&batch)?;
+                                let parts = channel.spill_writer.push_batch_async(batch).await?;
                                 // Send marker indicating batch was spilled
-                                (RepartitionBatch::Spilled, false)
+                                (RepartitionBatch::Spilled(parts), false)
                             }
                         };
 
@@ -1531,7 +1545,7 @@ enum StreamState {
     ReadingMemory,
     /// Waiting for a spilled batch from the spill stream.
     /// Must not poll channel until spilled batch is received to preserve ordering.
-    ReadingSpilled,
+    ReadingSpilled(usize),
 }
 
 /// This struct converts a receiver to a stream.
@@ -1623,11 +1637,12 @@ impl PerPartitionStream {
                                     .shrink(batch.get_array_memory_size());
                                 return Poll::Ready(Some(Ok(batch)));
                             }
-                            Ok(RepartitionBatch::Spilled) => {
+                            Ok(RepartitionBatch::Spilled(0)) => continue,
+                            Ok(RepartitionBatch::Spilled(parts)) => {
                                 // Batch was spilled, transition to reading from spill stream
                                 // We must block on spill stream until we get the batch
                                 // to preserve ordering
-                                self.state = StreamState::ReadingSpilled;
+                                self.state = StreamState::ReadingSpilled(parts);
                                 continue;
                             }
                             Err(e) => {
@@ -1650,11 +1665,15 @@ impl PerPartitionStream {
                         }
                     }
                 }
-                StreamState::ReadingSpilled => {
+                StreamState::ReadingSpilled(parts) => {
                     // Poll spill stream for the spilled batch
                     match self.spill_stream.poll_next_unpin(cx) {
                         Poll::Ready(Some(Ok(batch))) => {
-                            self.state = StreamState::ReadingMemory;
+                            self.state = if parts == 1 {
+                                StreamState::ReadingMemory
+                            } else {
+                                StreamState::ReadingSpilled(parts - 1)
+                            };
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         Poll::Ready(Some(Err(e))) => {
@@ -1737,6 +1756,10 @@ impl RecordBatchStream for PerPartitionStream {
         Arc::clone(&self.schema)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/repartition.rs"]
+mod spill_tests;
 
 #[cfg(test)]
 mod tests {

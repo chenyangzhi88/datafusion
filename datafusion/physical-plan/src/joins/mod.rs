@@ -74,6 +74,8 @@ pub(crate) type MapOffset = (usize, Option<u64>);
 
 #[cfg(test)]
 pub mod test_utils;
+#[cfg(test)]
+mod tests;
 
 /// The on clause of the join, as vector of (left, right) columns.
 pub type JoinOn = Vec<(PhysicalExprRef, PhysicalExprRef)>;

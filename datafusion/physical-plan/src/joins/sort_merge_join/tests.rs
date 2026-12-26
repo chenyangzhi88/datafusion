@@ -2182,6 +2182,129 @@ async fn overallocation_multi_batch_no_spill() -> Result<()> {
 }
 
 #[tokio::test]
+async fn first_buffered_spill_error_terminates_join() -> Result<()> {
+    use crate::test::memory_pool::{WAIT, bounded};
+    use datafusion_common::DataFusionError;
+
+    let batch = RecordBatch::try_from_iter([(
+        "k", Arc::new(Int32Array::from(vec![1])) as arrow::array::ArrayRef,
+    )])?;
+    let input = TestMemoryExec::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+    let exec = join(
+        input.clone(), input,
+        vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+        Inner,
+    )?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(bounded(1))
+        .with_disk_manager_builder(DiskManagerBuilder::default().with_max_temp_directory_size(1))
+        .build_arc()?;
+    let mut stream = exec.execute(0, Arc::new(TaskContext::default().with_runtime(runtime)))?;
+    tokio::time::timeout(WAIT, async {
+        let error = stream.next().await.expect("first batch must spill").unwrap_err();
+        assert!(matches!(error, DataFusionError::ResourcesExhausted(msg)
+            if msg.contains("max_temp_directory_size")));
+        assert!(stream.next().await.is_none());
+    }).await.expect("join stalled after failed spill");
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_view_spill_keeps_buffered_join_indices() -> Result<()> {
+    use arrow::array::{ArrayRef, StringViewArray, StringViewBuilder};
+    use arrow::buffer::Buffer;
+
+    let batch = |keys: Vec<i32>| {
+        let mut views = StringViewBuilder::new();
+        let id = views.append_block(Buffer::from_vec(vec![b'v'; 2 << 20]));
+        for &key in &keys {
+            // Keep this case above the 256 KiB compaction floor.
+            views.try_append_view(id, 0, 70000 + key as u32)?;
+        }
+        RecordBatch::try_from_iter([
+            ("k", Arc::new(Int32Array::from(keys)) as ArrayRef),
+            ("v", Arc::new(views.finish()) as ArrayRef),
+        ])
+    };
+    let left = batch(vec![1, 3, 3, 4])?;
+    let right = batch(vec![1, 2, 3, 4])?;
+    let on = vec![(
+        Arc::new(Column::new("k", 0)) as _,
+        Arc::new(Column::new("k", 0)) as _,
+    )];
+    let exec = join(
+        TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?,
+        TestMemoryExec::try_new_exec(&[vec![right.clone()]], right.schema(), None)?,
+        on, Inner,
+    )?;
+    let pool = crate::test::memory_pool::bounded(1);
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool.clone()).build_arc()?;
+    let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+    let output = common::collect(exec.execute(0, ctx)?).await?;
+    assert!(exec.metrics().unwrap().spill_count().unwrap() > 0);
+    assert!(exec.metrics().unwrap().spilled_bytes().unwrap() < 2 * 4 * 70004);
+    let mut lengths = Vec::new();
+    for batch in output {
+        let values = batch.column(3).as_any().downcast_ref::<StringViewArray>().unwrap();
+        lengths.extend(values.iter().map(|value| value.unwrap().len()));
+    }
+    assert_eq!(lengths, [70001, 70003, 70003, 70004]);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn spilled_view_dictionary_is_not_split_across_join_fragments() -> Result<()> {
+    use arrow::array::{ArrayRef, DictionaryArray, Int8Array, StringViewArray, StringViewBuilder};
+    use arrow::buffer::Buffer;
+    use arrow::datatypes::Int8Type;
+
+    // Two slices would concatenate 140 dictionary entries into Int8 keys.
+    const WIDTH: usize = 4096;
+    let mut bytes = vec![b'x'; 2 << 20];
+    for i in 0..70 {
+        bytes[i * WIDTH] = b'!' + i as u8;
+    }
+    let mut views = StringViewBuilder::new();
+    let block = views.append_block(Buffer::from_vec(bytes));
+    for i in 0..70 {
+        views.try_append_view(block, (i * WIDTH) as u32, WIDTH as u32)?;
+    }
+    let dict = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![69, 0]), Arc::new(views.finish()),
+    )?;
+    let left = RecordBatch::try_from_iter([("l", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])?;
+    let right = RecordBatch::try_from_iter([
+        ("r", Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef),
+        ("d", Arc::new(dict) as ArrayRef),
+    ])?;
+    let exec = join(
+        TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?,
+        TestMemoryExec::try_new_exec(&[vec![right.clone()]], right.schema(), None)?,
+        vec![(Arc::new(Column::new("l", 0)), Arc::new(Column::new("r", 0)))],
+        Inner,
+    )?;
+    let pool = crate::test::memory_pool::bounded(1);
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool.clone()).build_arc()?;
+    let output = common::collect(exec.execute(0, Arc::new(TaskContext::default().with_runtime(runtime)))?).await?;
+    let metrics = exec.metrics().unwrap();
+    assert_eq!(metrics.spilled_rows(), Some(2));
+    assert!(metrics.spilled_bytes().unwrap() < 2 * 70 * WIDTH);
+    let mut actual = Vec::new();
+    for batch in output {
+        let d = batch.column(2).as_any().downcast_ref::<DictionaryArray<Int8Type>>().unwrap();
+        let values = d.values().as_any().downcast_ref::<StringViewArray>().unwrap();
+        for key in d.keys().iter() {
+            let value = values.value(key.unwrap() as usize);
+            actual.push((value.len(), value.as_bytes()[0]));
+        }
+    }
+    assert_eq!(actual, [(WIDTH, b'!' + 69), (WIDTH, b'!')]);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overallocation_single_batch_spill() -> Result<()> {
     let left = build_table(
         ("a1", &vec![0, 1, 2, 3, 4, 5]),

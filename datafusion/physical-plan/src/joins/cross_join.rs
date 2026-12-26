@@ -23,7 +23,7 @@ use std::{any::Any, sync::Arc, task::Poll};
 use super::utils::{
     BatchSplitter, BatchTransformer, BuildProbeJoinMetrics, NoopBatchTransformer,
     OnceAsync, OnceFut, StatefulStreamResult, adjust_right_output_partitioning,
-    reorder_output_after_swap,
+    concat_join_batches, reorder_output_after_swap,
 };
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -38,7 +38,6 @@ use crate::{
 };
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::stats::Precision;
 use datafusion_common::{
@@ -220,7 +219,7 @@ async fn load_left_input(
     let left_schema = stream.schema();
 
     // Load all batches and count the rows
-    let (batches, _metrics, reservation) = stream
+    let (batches, metrics, mut reservation) = stream
         .try_fold(
             (Vec::new(), metrics, reservation),
             |(mut batches, metrics, reservation), batch| async {
@@ -238,7 +237,9 @@ async fn load_left_input(
         )
         .await?;
 
-    let merged_batch = concat_batches(&left_schema, &batches)?;
+    let merged_batch = concat_join_batches::<{ i32::MAX as usize }>(
+        &left_schema, batches.iter(), Some(&[]), &mut reservation, &metrics.build_mem_used,
+    )?;
 
     Ok(JoinLeftData {
         merged_batch,
@@ -549,8 +550,28 @@ fn build_batch(
     let arrays = left_data
         .columns()
         .iter()
-        .map(|arr| {
-            let scalar = ScalarValue::try_from_array(arr, left_index)?;
+        .enumerate()
+        .map(|(i, arr)| {
+            use arrow::datatypes::DataType;
+            let check_size = |size: usize| -> Result<()> {
+                if size.saturating_mul(batch.num_rows()) > i32::MAX as usize {
+                    return Err(datafusion_common::DataFusionError::ResourcesExhausted(
+                        "Cross join output batch exceeds the 32-bit offset limit".into(),
+                    ));
+                }
+                Ok(())
+            };
+            let scalar = match ScalarValue::try_from_array(arr, left_index)? {
+                ScalarValue::Utf8View(v) if schema.field(i).data_type() == &DataType::Utf8 => {
+                    check_size(v.as_ref().map_or(0, String::len))?;
+                    ScalarValue::Utf8(v)
+                }
+                ScalarValue::BinaryView(v) if schema.field(i).data_type() == &DataType::Binary => {
+                    check_size(v.as_ref().map_or(0, Vec::len))?;
+                    ScalarValue::Binary(v)
+                }
+                other => other,
+            };
             scalar.to_array_of_size(batch.num_rows())
         })
         .collect::<Result<Vec<_>>>()?;

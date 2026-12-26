@@ -21,7 +21,7 @@
 //! infinite inputs.
 
 use std::any::Any;
-use std::cmp::{Ordering, min};
+use std::cmp::min;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -55,10 +55,11 @@ use datafusion_common::{
     HashMap, Result, arrow_datafusion_err, exec_datafusion_err, exec_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::window_state::{PartitionBatchState, WindowAggState};
 use datafusion_physical_expr::window::{
-    PartitionBatches, PartitionKey, PartitionWindowAggStates, WindowState,
+    PartitionBatches, PartitionKey, PartitionWindowAggStates, PlainAggregateWindowExpr, WindowState,
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{
@@ -69,7 +70,7 @@ use ahash::RandomState;
 use futures::stream::Stream;
 use futures::{StreamExt, ready};
 use hashbrown::hash_table::HashTable;
-use indexmap::IndexMap;
+use indexmap::map::Entry;
 use log::debug;
 
 /// Window execution plan
@@ -364,14 +365,63 @@ impl ExecutionPlan for BoundedWindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let closed = if matches!(self.input_order_mode, InputOrderMode::Sorted)
+            && self.window_expr[0].partition_by().len() == 1
+        {
+            let schema = self.input.schema();
+            super::closed::partition_column(&self.partition_by_sort_keys()?, &schema)
+                .filter(|key| self.window_expr.iter().all(|expr| {
+                    matches!(expr.partition_by(), [arg] if super::closed::direct_column(arg.as_ref()) == Some(*key))
+                        && expr.order_by() == self.window_expr[0].order_by()
+                        && super::closed::eligible(expr.as_ref(), &schema)
+                }))
+                .map(|key| (key, MemoryConsumer::new("BoundedWindowAgg")
+                    .register(context.memory_pool())))
+        } else {
+            None
+        };
+        // Sorted sliding inputs can drain the original batches in FIFO order.
+        // Charge the retained sliding workspace to the same pool as closed windows.
+        let sliding = (matches!(self.input_order_mode, InputOrderMode::Sorted)
+            && closed.is_none()
+            && self.input.schema().fields().iter().all(|f| f.data_type().is_primitive())
+            && self.window_expr.iter().all(|expr| {
+                use datafusion_physical_expr::window::SlidingAggregateWindowExpr;
+                expr.as_any().downcast_ref::<SlidingAggregateWindowExpr>()
+                    .is_some_and(SlidingAggregateWindowExpr::direct_sliding_input)
+                    && expr.order_by().iter().all(|sort| super::closed::direct_column(sort.expr.as_ref()).is_some())
+            }))
+            .then(|| MemoryConsumer::new("BoundedWindowAgg").register(context.memory_pool()));
         let input = self.input.execute(partition, context)?;
         let search_mode = self.get_search_algo()?;
+        // Only the final sorted partition can still be open. A fixed-width
+        // input avoids deferring dictionary or variable-offset concat errors.
+        let deferred_key = if matches!(self.input_order_mode, InputOrderMode::Sorted)
+            && self.window_expr.iter().all(|expr| {
+                expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
+                    .is_some_and(PlainAggregateWindowExpr::can_defer_partition_input)
+            })
+            && input.schema().fields().iter().all(|f| {
+                f.data_type().primitive_width().is_some()
+                    || matches!(f.data_type(), arrow::datatypes::DataType::FixedSizeBinary(_))
+            })
+            && let [key] = self.partition_by_sort_keys()?.as_slice()
+            && let Some(col) = key.expr.as_any().downcast_ref::<super::Column>()
+            && input.schema().field(col.index()).data_type().is_integer()
+        {
+            Some(col.index())
+        } else {
+            None
+        };
         let stream = Box::pin(BoundedWindowAggStream::new(
             Arc::clone(&self.schema),
             self.window_expr.clone(),
             input,
             BaselineMetrics::new(&self.metrics, partition),
             search_mode,
+            deferred_key,
+            closed,
+            sliding,
         )?);
         Ok(stream)
     }
@@ -429,6 +479,7 @@ trait PartitionSearcher: Send {
     fn update_partition_batch(
         &mut self,
         input_buffer: &mut RecordBatch,
+        sliding: Option<(&mut VecDeque<RecordBatch>, &MemoryReservation, usize)>,
         record_batch: RecordBatch,
         window_expr: &[Arc<dyn WindowExpr>],
         partition_buffers: &mut PartitionBatches,
@@ -439,25 +490,34 @@ trait PartitionSearcher: Send {
         let partition_batches =
             self.evaluate_partition_batches(&record_batch, window_expr)?;
         for (partition_row, partition_batch) in partition_batches {
-            if let Some(partition_batch_state) = partition_buffers.get_mut(&partition_row)
-            {
-                partition_batch_state.extend(&partition_batch)?
-            } else {
-                let options = RecordBatchOptions::new()
-                    .with_row_count(Some(partition_batch.num_rows()));
-                // Use input_schema for the buffer schema, not `record_batch.schema()`
-                // as it may not have the "correct" schema in terms of output
-                // nullability constraints. For details, see the following issue:
-                // https://github.com/apache/datafusion/issues/9320
-                let partition_batch = RecordBatch::try_new_with_options(
-                    Arc::clone(self.input_schema()),
-                    partition_batch.columns().to_vec(),
-                    &options,
-                )?;
-                let partition_batch_state =
-                    PartitionBatchState::new_with_batch(partition_batch);
-                partition_buffers.insert(partition_row, partition_batch_state);
-            }
+            let entry = match partition_buffers.entry(partition_row) {
+                Entry::Occupied(mut entry) => {
+                    let partition_batch_state = entry.get_mut();
+                    if let Some((_, memory, pending_bytes)) = &sliding {
+                        // Only the first sorted partition can span batches.
+                        partition_batch_state.extend_reserved(&partition_batch, |n| memory.try_grow(n))?;
+                        memory.try_resize(pending_bytes.saturating_add(
+                            partition_batch_state.record_batch.get_array_memory_size(),
+                        ))?;
+                    } else {
+                        partition_batch_state.extend(&partition_batch)?;
+                    }
+                    continue;
+                }
+                Entry::Vacant(entry) => entry,
+            };
+            let options = RecordBatchOptions::new()
+                .with_row_count(Some(partition_batch.num_rows()));
+            // Use input_schema for the buffer schema, not `record_batch.schema()`
+            // as it may not have the "correct" schema in terms of output
+            // nullability constraints. For details, see the following issue:
+            // https://github.com/apache/datafusion/issues/9320
+            let partition_batch = RecordBatch::try_new_with_options(
+                Arc::clone(self.input_schema()),
+                partition_batch.columns().to_vec(),
+                &options,
+            )?;
+            entry.insert(PartitionBatchState::new_with_batch(partition_batch));
         }
 
         if self.is_mode_linear() {
@@ -481,11 +541,13 @@ trait PartitionSearcher: Send {
         }
         self.mark_partition_end(partition_buffers);
 
-        *input_buffer = if input_buffer.num_rows() == 0 {
-            record_batch
+        if let Some((pending, _, _)) = sliding {
+            pending.push_back(record_batch);
+        } else if input_buffer.num_rows() == 0 {
+            *input_buffer = record_batch;
         } else {
-            concat_batches(self.input_schema(), [input_buffer, &record_batch])?
-        };
+            *input_buffer = concat_batches(self.input_schema(), [&*input_buffer, &record_batch])?;
+        }
 
         Ok(())
     }
@@ -794,7 +856,7 @@ impl PartitionSearcher for SortedSearch {
         partition_buffers: &mut PartitionBatches,
         _window_expr: &[Arc<dyn WindowExpr>],
     ) -> Result<Option<Vec<ArrayRef>>> {
-        let n_out = self.calculate_n_out_row(window_agg_states, partition_buffers);
+        let n_out = Self::calculate_n_out_row(window_agg_states, partition_buffers);
         if n_out == 0 {
             Ok(None)
         } else {
@@ -832,7 +894,11 @@ impl PartitionSearcher for SortedSearch {
             .map(|range| {
                 let row = get_row_at_idx(&partition_bys, range.start)?;
                 let len = range.end - range.start;
-                let slice = record_batch.slice(range.start, len);
+                let slice = if len == num_rows {
+                    record_batch.clone()
+                } else {
+                    record_batch.slice(range.start, len)
+                };
                 Ok((row, slice))
             })
             .collect::<Result<Vec<_>>>()
@@ -857,46 +923,40 @@ impl PartitionSearcher for SortedSearch {
 impl SortedSearch {
     /// Calculates how many rows we can output.
     fn calculate_n_out_row(
-        &mut self,
         window_agg_states: &[PartitionWindowAggStates],
         partition_buffers: &mut PartitionBatches,
     ) -> usize {
         // Different window aggregators may produce results at different rates.
         // We produce the overall batch result only as fast as the slowest one.
-        let mut counts = vec![];
-        let out_col_counts = window_agg_states.iter().map(|window_agg_state| {
-            // Store how many elements are generated for the current
-            // window expression:
-            let mut cur_window_expr_out_result_len = 0;
-            // We iterate over `window_agg_state`, which is an IndexMap.
-            // Iterations follow the insertion order, hence we preserve
-            // sorting when partition columns are sorted.
-            let mut per_partition_out_results = HashMap::new();
-            for (row, WindowState { state, .. }) in window_agg_state.iter() {
-                cur_window_expr_out_result_len += state.out_col.len();
-                let count = per_partition_out_results.entry(row).or_insert(0);
-                if *count < state.out_col.len() {
-                    *count = state.out_col.len();
-                }
-                // If we do not generate all results for the current
-                // partition, we do not generate results for next
-                // partition --  otherwise we will lose input ordering.
-                if state.n_row_result_missing > 0 {
+        // IndexMap already keeps each partition once, in output order. Find
+        // the limiting expression first, then read counts only from its prefix.
+        let mut minimum = usize::MAX;
+        let mut slowest = None;
+        for states in window_agg_states {
+            let mut rows = 0;
+            for entry in states.values() {
+                rows += entry.state.out_col.len();
+                if rows >= minimum || entry.state.n_row_result_missing != 0 {
                     break;
                 }
             }
-            counts.push(per_partition_out_results);
-            cur_window_expr_out_result_len
-        });
-        argmin(out_col_counts).map_or(0, |(min_idx, minima)| {
-            let mut slowest_partition = counts.swap_remove(min_idx);
-            for (partition_key, partition_batch) in partition_buffers.iter_mut() {
-                if let Some(count) = slowest_partition.remove(partition_key) {
-                    partition_batch.n_out_row = count;
-                }
+            if rows < minimum {
+                minimum = rows;
+                slowest = Some(states);
             }
-            minima
-        })
+        }
+        let Some(states) = slowest else {
+            return 0;
+        };
+        for (key, entry) in states {
+            if let Some(partition) = partition_buffers.get_mut(key) {
+                partition.n_out_row = entry.state.out_col.len();
+            }
+            if entry.state.n_row_result_missing != 0 {
+                break;
+            }
+        }
+        minimum
     }
 }
 
@@ -925,6 +985,12 @@ pub struct BoundedWindowAggStream {
     /// The record batch executor receives as input (i.e. the columns needed
     /// while calculating aggregation results).
     input_buffer: RecordBatch,
+    sliding: Option<MemoryReservation>,
+    deferred_key: Option<usize>,
+    closed: Option<(usize, MemoryReservation)>,
+    pending: VecDeque<RecordBatch>,
+    pending_bytes: usize,
+    pending_offset: usize,
     /// We separate `input_buffer` based on partitions (as
     /// determined by PARTITION BY columns) and store them per partition
     /// in `partition_batches`. We use this variable when calculating results
@@ -954,13 +1020,15 @@ impl BoundedWindowAggStream {
     // from `self.partition_batches` in corresponding partition.
     // For instance, if `n_out` number of rows are calculated, we can remove
     // first `n_out` rows from `self.input_buffer`.
-    fn prune_state(&mut self, n_out: usize) -> Result<()> {
+    fn prune_state(&mut self, n_out: usize, tail_borrowed: bool) -> Result<()> {
         // Prune `self.window_agg_states`:
         self.prune_out_columns();
         // Prune `self.partition_batches`:
-        self.prune_partition_batches();
+        self.prune_partition_batches(tail_borrowed)?;
         // Prune `self.input_buffer`:
-        self.prune_input_batch(n_out)?;
+        if self.sliding.is_none() {
+            self.prune_input_batch(n_out)?;
+        }
         // Prune internal state of search algorithm.
         self.search_mode.prune(n_out);
         Ok(())
@@ -975,6 +1043,13 @@ impl Stream for BoundedWindowAggStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let poll = self.poll_next_inner(cx);
+        if self.sliding.is_some() && matches!(&poll, Poll::Ready(Some(Err(_)) | None)) {
+            self.finished = true;
+            self.pending.clear();
+            self.partition_buffers.clear();
+            self.window_agg_states.clear();
+            self.sliding = None;
+        }
         self.baseline_metrics.record_poll(poll)
     }
 }
@@ -987,20 +1062,158 @@ impl BoundedWindowAggStream {
         input: SendableRecordBatchStream,
         baseline_metrics: BaselineMetrics,
         search_mode: Box<dyn PartitionSearcher>,
+        deferred_key: Option<usize>,
+        closed: Option<(usize, MemoryReservation)>,
+        sliding: Option<MemoryReservation>,
     ) -> Result<Self> {
-        let state = window_expr.iter().map(|_| IndexMap::new()).collect();
+        let state = window_expr.iter().map(|_| PartitionWindowAggStates::default()).collect();
         let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
         Ok(Self {
             schema,
             input,
             input_buffer: empty_batch,
-            partition_buffers: IndexMap::new(),
+            sliding,
+            deferred_key,
+            closed,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            pending_offset: 0,
+            partition_buffers: PartitionBatches::default(),
             window_agg_states: state,
             finished: false,
             window_expr,
             baseline_metrics,
             search_mode,
         })
+    }
+
+    fn continues_partition(&self, batch: &RecordBatch) -> Result<bool> {
+        let Some(index) = self.deferred_key else { return Ok(false) };
+        let Some((key, state)) = self.partition_buffers.first() else { return Ok(false) };
+        if self.partition_buffers.len() != 1 || state.is_end || batch.num_rows() == 0
+            || self.input_buffer.num_rows() != state.record_batch.num_rows()
+        {
+            return Ok(false);
+        }
+        // Sorted on this single integer key, so matching endpoints prove
+        // the whole batch belongs to this open partition, including NULLs.
+        let column = std::slice::from_ref(batch.column(index));
+        Ok(get_row_at_idx(column, 0)? == *key
+            && get_row_at_idx(column, batch.num_rows() - 1)? == *key)
+    }
+
+    fn flush_pending(&mut self) -> Result<()> {
+        if self.sliding.is_some() || self.pending.is_empty() {
+            return Ok(());
+        }
+        let batches = std::iter::once(&self.input_buffer).chain(&self.pending);
+        let batch = concat_batches(self.search_mode.input_schema(), batches)?;
+        self.pending.clear();
+        // The open partition is also the entire unconsumed input. Share
+        // one coalesced batch between both views.
+        let (_, partition) = self.partition_buffers.first_mut()
+            .ok_or_else(|| exec_datafusion_err!("Missing open window partition"))?;
+        partition.record_batch = batch.clone();
+        self.input_buffer = batch;
+        Ok(())
+    }
+
+    // Only the carried partition and the new tail need a key, a batch
+    // buffer and one state per expression. The middle is already complete.
+    fn try_closed(&mut self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+        let Some((key, memory)) = &self.closed else { return Ok(None) };
+        if batch.num_rows() < 2 || self.partition_buffers.len() > 1 {
+            return Ok(None);
+        }
+        let array = batch.column(*key);
+        // A single sorted partition should only be scanned by the old path.
+        let equal = arrow::array::make_comparator(
+            array.as_ref(), array.as_ref(), arrow::compute::SortOptions::default(),
+        )?;
+        if equal(0, batch.num_rows() - 1).is_eq() {
+            return Ok(None);
+        }
+        let column = std::slice::from_ref(array);
+        let mut ranges = arrow::compute::partition(column)?.ranges();
+        let carried = !self.partition_buffers.is_empty();
+        let continues = if let Some((old, _)) = self.partition_buffers.first() {
+            get_row_at_idx(column, 0)? == *old
+        } else {
+            false
+        };
+        let last = ranges.len() - 1;
+        let end = ranges[last].start;
+        let ranges = &mut ranges[usize::from(continues)..last];
+        let Some(first) = ranges.first() else { return Ok(None) };
+        let start = first.start;
+        let middle = batch.slice(start, end - start);
+        let scratch = memory.new_empty();
+        if !super::closed::admit_value_peers(&self.window_expr, middle.num_rows(), &scratch) {
+            return Ok(None);
+        }
+        for r in &mut *ranges {
+            r.start -= start;
+            r.end -= start;
+        }
+
+        let schema = self.search_mode.input_schema();
+        let mut tail = PartitionBatches::default();
+        let tail_batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            batch.columns().iter().map(|a| a.slice(end, batch.num_rows() - end)).collect(),
+        )?;
+        tail.insert(get_row_at_idx(column, end)?, PartitionBatchState::new_with_batch(tail_batch));
+        if let Some((_, head)) = self.partition_buffers.first_mut() {
+            if continues {
+                head.extend(&batch.slice(0, start))?;
+            }
+            head.is_end = true;
+        }
+        self.input_buffer = if self.input_buffer.num_rows() == 0 {
+            batch.clone()
+        } else {
+            concat_batches(schema, [&self.input_buffer, batch])?
+        };
+
+        // Preserve expression-major evaluation and commit one output only
+        // after the whole input batch succeeds, including its open tail.
+        let mut keys = vec![Arc::clone(middle.column(*key))];
+        let mut peers = Vec::new();
+        let mut columns = Vec::with_capacity(self.window_expr.len());
+        for (expr, states) in self.window_expr.iter().zip(&mut self.window_agg_states) {
+            if carried {
+                expr.evaluate_stateful(&self.partition_buffers, states)?;
+            }
+            columns.push(super::closed::evaluate(
+                expr.as_ref(), &middle, ranges, &mut keys, &mut peers, &scratch,
+            )?);
+            expr.evaluate_stateful(&tail, states)?;
+        }
+        self.partition_buffers.extend(tail);
+        let ready = SortedSearch::calculate_n_out_row(
+            &self.window_agg_states, &mut self.partition_buffers,
+        );
+        if ready == 0 {
+            return self.finish_output(columns).map(Some);
+        }
+        for (column, states) in columns.iter_mut().zip(&self.window_agg_states) {
+            let mut pieces = Vec::with_capacity(3);
+            let mut remaining = ready;
+            if carried {
+                let head = &states.first().unwrap().1.state.out_col;
+                if !head.is_empty() {
+                    pieces.push(head.as_ref());
+                    remaining -= head.len();
+                }
+            }
+            pieces.push(column.as_ref());
+            let tail = states.last().unwrap().1.state.out_col.slice(0, remaining);
+            if remaining != 0 {
+                pieces.push(tail.as_ref());
+            }
+            *column = concat(&pieces)?;
+        }
+        self.finish_output(columns).map(Some)
     }
 
     fn compute_aggregates(&mut self) -> Result<Option<RecordBatch>> {
@@ -1011,29 +1224,76 @@ impl BoundedWindowAggStream {
             cur_window_expr.evaluate_stateful(&self.partition_buffers, state)?;
         }
 
-        let schema = Arc::clone(&self.schema);
         let window_expr_out = self.search_mode.calculate_out_columns(
             &self.input_buffer,
             &self.window_agg_states,
             &mut self.partition_buffers,
             &self.window_expr,
         )?;
-        if let Some(window_expr_out) = window_expr_out {
-            let n_out = window_expr_out[0].len();
-            // right append new columns to corresponding section in the original input buffer.
-            let columns_to_show = self
-                .input_buffer
-                .columns()
-                .iter()
-                .map(|elem| elem.slice(0, n_out))
-                .chain(window_expr_out)
-                .collect::<Vec<_>>();
-            let n_generated = columns_to_show[0].len();
-            self.prune_state(n_generated)?;
-            Ok(Some(RecordBatch::try_new(schema, columns_to_show)?))
+        window_expr_out.map(|cols| self.finish_output(cols)).transpose()
+    }
+
+    fn finish_output(&mut self, window_expr_out: Vec<ArrayRef>) -> Result<RecordBatch> {
+        let n_out = window_expr_out[0].len();
+        // With a large FOLLOWING bound the unconsumed suffix may be
+        // much larger than n_out. Only concatenate rows being delivered.
+        let ready;
+        let mut tail_borrowed = false;
+        let input = if let Some(memory) = &self.sliding {
+            // Only the first sorted partition can have an independent
+            // buffer. A new tail is a slice of the last queued batch.
+            let new_tail = self.partition_buffers.len() > 1 || memory.size() == self.pending_bytes;
+            let mut remaining = n_out;
+            let mut pieces = Vec::new();
+            while remaining > 0 {
+                let batch = self.pending.front()
+                    .ok_or_else(|| exec_datafusion_err!("Missing sliding window input"))?;
+                let available = batch.num_rows() - self.pending_offset;
+                let n = remaining.min(available);
+                if n < available {
+                    // A partial dequeue still pins all original buffers.
+                    pieces.push(batch.slice(self.pending_offset, n));
+                    self.pending_offset += n;
+                } else {
+                    let bytes = batch.get_array_memory_size();
+                    self.pending_bytes -= bytes;
+                    let batch = self.pending.pop_front().unwrap();
+                    pieces.push(if self.pending_offset == 0 {
+                        batch
+                    } else {
+                        batch.slice(std::mem::take(&mut self.pending_offset), n)
+                    });
+                }
+                remaining -= n;
+            }
+            ready = if pieces.len() == 1 {
+                pieces.pop().unwrap()
+            } else {
+                // The dequeued pieces still own their input until concat
+                // finishes. Admit the destination while both are live.
+                let schema = self.search_mode.input_schema();
+                let bitmap = n_out.div_ceil(8).next_multiple_of(64);
+                let bytes = schema.fields().iter().try_fold(0usize, |total, field| {
+                    let width = field.data_type().primitive_width()?;
+                    let data = n_out.checked_mul(width)?.checked_next_multiple_of(64)?;
+                    total.checked_add(data)?.checked_add(bitmap)
+                }).ok_or_else(|| exec_datafusion_err!("Sliding output size overflow"))?;
+                memory.try_grow(bytes)?;
+                concat_batches(schema, &pieces)?
+            };
+            drop(pieces);
+            tail_borrowed = new_tail && !self.pending.is_empty();
+            &ready
         } else {
-            Ok(None)
-        }
+            &self.input_buffer
+        };
+        let full = n_out == input.num_rows();
+        let columns = input.columns().iter()
+            .map(|elem| if full { Arc::clone(elem) } else { elem.slice(0, n_out) })
+            .chain(window_expr_out)
+            .collect();
+        self.prune_state(n_out, tail_borrowed)?;
+        Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
     }
 
     #[inline]
@@ -1052,8 +1312,23 @@ impl BoundedWindowAggStream {
                 // stopped when dropped.
                 let _timer = elapsed_compute.timer();
 
+                if self.continues_partition(&batch)? {
+                    self.pending.push_back(batch);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.flush_pending()?;
+                if let Some(output) = self.try_closed(&batch)? {
+                    return Poll::Ready(Some(Ok(output)));
+                }
+                if let Some(memory) = &self.sliding && batch.num_rows() != 0 {
+                    let bytes = batch.get_array_memory_size();
+                    memory.try_grow(bytes)?;
+                    self.pending_bytes += bytes;
+                }
                 self.search_mode.update_partition_batch(
                     &mut self.input_buffer,
+                    self.sliding.as_ref().map(|memory| (&mut self.pending, memory, self.pending_bytes)),
                     batch,
                     &self.window_expr,
                     &mut self.partition_buffers,
@@ -1061,13 +1336,16 @@ impl BoundedWindowAggStream {
                 if let Some(batch) = self.compute_aggregates()? {
                     return Poll::Ready(Some(Ok(batch)));
                 }
-                self.poll_next_inner(cx)
+                // A whole partition may produce no rows until the final batch.
+                cx.waker().wake_by_ref();
+                Poll::Pending
             }
             Some(Err(e)) => Poll::Ready(Some(Err(e))),
             None => {
                 let _timer = elapsed_compute.timer();
 
                 self.finished = true;
+                self.flush_pending()?;
                 for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
                     partition_batch_state.is_end = true;
                 }
@@ -1081,12 +1359,22 @@ impl BoundedWindowAggStream {
 
     /// Prunes the sections of the record batch (for each partition)
     /// that we no longer need to calculate the window function result.
-    fn prune_partition_batches(&mut self) {
+    fn prune_partition_batches(&mut self, tail_borrowed: bool) -> Result<()> {
         // Remove partitions which we know already ended (is_end flag is true).
         // Since the retain method preserves insertion order, we still have
         // ordering in between partitions after removal.
         self.partition_buffers
             .retain(|_, partition_batch_state| !partition_batch_state.is_end);
+
+        if let Some(memory) = &self.sliding {
+            // Dequeue can transfer the last reference to the open tail.
+            // Settle both owners together, never releasing that allocation
+            // and trying to reacquire it from a competing consumer.
+            let retained = self.partition_buffers.first()
+                .filter(|(_, state)| !tail_borrowed && state.record_batch.num_rows() != 0)
+                .map_or(0, |(_, state)| state.record_batch.get_array_memory_size());
+            memory.try_resize(self.pending_bytes.saturating_add(retained))?;
+        }
 
         // The data in `self.partition_batches` is used by all window expressions.
         // Therefore, when removing from `self.partition_batches`, we need to remove
@@ -1099,19 +1387,16 @@ impl BoundedWindowAggStream {
         // batch in `self.partition_batches`.
 
         // Calculate how many elements to prune for each partition batch
-        let mut n_prune_each_partition = HashMap::new();
+        let mut n_prune_each_partition = HashMap::<PartitionKey, usize>::new();
         for window_agg_state in self.window_agg_states.iter_mut() {
             window_agg_state.retain(|_, WindowState { state, .. }| !state.is_end);
             for (partition_row, WindowState { state: value, .. }) in window_agg_state {
                 let n_prune =
                     min(value.window_frame_range.start, value.last_calculated_index);
-                if let Some(current) = n_prune_each_partition.get_mut(partition_row) {
-                    if n_prune < *current {
-                        *current = n_prune;
-                    }
-                } else {
-                    n_prune_each_partition.insert(partition_row.clone(), n_prune);
-                }
+                n_prune_each_partition
+                    .entry_ref(partition_row.as_slice())
+                    .and_modify(|current| *current = min(*current, n_prune))
+                    .or_insert(n_prune);
             }
         }
 
@@ -1119,15 +1404,30 @@ impl BoundedWindowAggStream {
         for (partition_row, n_prune) in n_prune_each_partition.iter() {
             let pb_state = &mut self.partition_buffers[partition_row];
 
-            let batch = &pb_state.record_batch;
-            pb_state.record_batch = batch.slice(*n_prune, batch.num_rows() - n_prune);
+            let pruned = if let Some(memory) = &self.sliding {
+                let removed = pb_state.compact_prefix(*n_prune, |n| memory.try_grow(n))?;
+                if removed != 0 {
+                    let retained = if pb_state.record_batch.num_rows() == 0 {
+                        0
+                    } else {
+                        pb_state.record_batch.get_array_memory_size()
+                    };
+                    memory.try_resize(self.pending_bytes.saturating_add(retained))?;
+                }
+                removed
+            } else {
+                let batch = &pb_state.record_batch;
+                pb_state.record_batch = batch.slice(*n_prune, batch.num_rows() - n_prune);
+                *n_prune
+            };
             pb_state.n_out_row = 0;
 
             // Update state indices since we have pruned some rows from the beginning:
             for window_agg_state in self.window_agg_states.iter_mut() {
-                window_agg_state[partition_row].state.prune_state(*n_prune);
+                window_agg_state[partition_row].state.prune_state(pruned);
             }
         }
+        Ok(())
     }
 
     /// Prunes the section of the input batch whose aggregate results
@@ -1135,6 +1435,10 @@ impl BoundedWindowAggStream {
     fn prune_input_batch(&mut self, n_out: usize) -> Result<()> {
         // Prune first n_out rows from the input_buffer
         let n_to_keep = self.input_buffer.num_rows() - n_out;
+        if n_to_keep == 0 {
+            self.input_buffer = RecordBatch::new_empty(self.input_buffer.schema());
+            return Ok(());
+        }
         let batch_to_keep = self
             .input_buffer
             .columns()
@@ -1184,12 +1488,6 @@ impl RecordBatchStream for BoundedWindowAggStream {
     }
 }
 
-// Gets the index of minimum entry, returns None if empty.
-fn argmin<T: PartialOrd>(data: impl Iterator<Item = T>) -> Option<(usize, T)> {
-    data.enumerate()
-        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(Ordering::Equal))
-}
-
 /// Calculates the section we can show results for expression
 fn get_aggregate_result_out_column(
     partition_window_agg_states: &PartitionWindowAggStates,
@@ -1222,7 +1520,9 @@ fn get_aggregate_result_out_column(
         }
     }
 
-    if !batches_to_concat.is_empty() {
+    if batches_to_concat.len() == 1 {
+        result = batches_to_concat.pop();
+    } else if !batches_to_concat.is_empty() {
         let array_refs: Vec<&dyn Array> =
             batches_to_concat.iter().map(|a| a.as_ref()).collect();
         result = Some(concat(&array_refs)?);

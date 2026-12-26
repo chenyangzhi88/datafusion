@@ -117,6 +117,23 @@ fn identity_facts(plan: &LogicalPlan) -> Result<Vec<(usize, bool)>> {
 }
 
 #[test]
+fn adjacent_correlated_filters_keep_both_keys_on_the_same_input() -> Result<()> {
+    let plan = LogicalPlanBuilder::from(correlated_input()?)
+        .filter(col("i.b").eq(out_ref_col(DataType::UInt32, "o.b")))?
+        .project([col("i.c")])?
+        .build()?;
+    let mut pull = PullUpCorrelatedExpr::new().with_exists_sub_query(true);
+    let rewritten = plan.rewrite(&mut pull)?.data;
+    assert!(pull.can_pull_up);
+    assert_eq!(pull.join_filters.len(), 2);
+    assert!(rewritten.all_out_ref_exprs().is_empty());
+    for name in ["a", "b", "c"] {
+        rewritten.schema().field_with_unqualified_name(name)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn typed_identity_preserves_occurrences_and_original_opaque_sort_union_guards()
 -> Result<()> {
     let child = LogicalPlanBuilder::from(correlated_input()?)

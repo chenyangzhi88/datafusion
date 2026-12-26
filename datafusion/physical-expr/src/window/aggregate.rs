@@ -76,6 +76,23 @@ impl PlainAggregateWindowExpr {
         &self.aggregate
     }
 
+    /// Open partitions produce no output, and evaluating their arguments
+    /// cannot invoke expressions with side effects or diagnostics.
+    pub fn can_defer_partition_input(&self) -> bool {
+        self.is_unfiltered_partition()
+            && self.expressions().iter().all(|e| e.as_any().is::<crate::expressions::Column>())
+    }
+
+    /// Whole-partition callers must separately check argument evaluation.
+    pub fn is_unfiltered_partition(&self) -> bool {
+        self.is_constant_in_partition && self.order_by.is_empty() && self.filter.is_none()
+    }
+
+    /// The batch window path only accepts the original unfiltered input.
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
     pub fn add_equal_orderings(
         &self,
         eq_properties: &mut EquivalenceProperties,
@@ -253,7 +270,9 @@ impl AggregateWindowExpr for PlainAggregateWindowExpr {
             // deals with expiring data as its starting point is always the
             // same point (i.e. the beginning of the table/frame). Hence, we
             // do not call `retract_batch`.
-            if update_bound > 0 {
+            if update_bound > 0 && filter_mask.is_none() && value_slice.len() == 1 {
+                accumulator.update_batch(&[value_slice[0].slice(last_range.end, update_bound)])?;
+            } else if update_bound > 0 {
                 let slice_mask =
                     filter_mask.map(|m| m.slice(last_range.end, update_bound));
                 let update: Vec<ArrayRef> = value_slice

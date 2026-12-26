@@ -50,6 +50,9 @@ use datafusion_physical_expr::{EquivalenceProperties, LexOrdering, Partitioning}
 use futures::{Future, FutureExt};
 
 pub mod exec;
+#[cfg(test)]
+#[path = "tests/memory_pool.rs"]
+pub(crate) mod memory_pool;
 
 /// `TestMemoryExec` is a mock equivalent to [`MemorySourceConfig`] with [`ExecutionPlan`] implemented for testing.
 /// i.e. It has some but not all the functionality of [`MemorySourceConfig`].

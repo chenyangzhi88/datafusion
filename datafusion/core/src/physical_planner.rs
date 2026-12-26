@@ -76,7 +76,7 @@ use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_expr::dml::{CopyTo, InsertOp};
 use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, GroupingSet, NullTreatment, WindowFunction,
-    WindowFunctionParams, physical_name,
+    WindowFunctionDefinition, WindowFunctionParams, physical_name,
 };
 use datafusion_expr::expr_rewriter::unnormalize_cols;
 use datafusion_expr::logical_plan::builder::wrap_projection_for_join_if_necessary;
@@ -407,15 +407,16 @@ impl DefaultPhysicalPlanner {
             // Because of how we extend the visit stack here, we visit the children
             // in reverse order of how they appear, so later we need to reverse
             // the order of children when building the nodes.
-            dfs_visit_stack.extend(node.inputs().iter().map(|&n| (Some(current_index), n)));
-            let state = match node.inputs().len() {
+            let inputs = node.inputs();
+            dfs_visit_stack.extend(inputs.iter().map(|&n| (Some(current_index), n)));
+            let state = match inputs.len() {
                 0 => {
                     flat_tree_leaf_indices.push(current_index);
                     NodeState::ZeroOrOneChild
                 }
                 1 => NodeState::ZeroOrOneChild,
-                _ => {
-                    let ready_children = Vec::with_capacity(node.inputs().len());
+                count => {
+                    let ready_children = Vec::with_capacity(count);
                     let ready_children = Mutex::new(ready_children);
                     NodeState::TwoOrMoreChildren(ready_children)
                 }
@@ -2280,7 +2281,7 @@ pub fn create_window_expr_with_name(
                 .map(|f| create_physical_expr(f, logical_schema, execution_props))
                 .transpose()?;
 
-            windows::create_window_expr(
+            let expr = windows::create_window_expr(
                 fun,
                 name,
                 &physical_args,
@@ -2291,7 +2292,19 @@ pub fn create_window_expr_with_name(
                 ignore_nulls,
                 *distinct,
                 physical_filter,
-            )
+            )?;
+            // This is where both the concrete built-in and the validated
+            // physical arguments are available. Never identify a UDF by name.
+            if !ignore_nulls && !distinct && filter.is_none()
+                && let WindowFunctionDefinition::WindowUDF(udf) = fun
+                && let Some(nth) = udf.inner().as_any()
+                    .downcast_ref::<datafusion_functions_window::nth_value::NthValue>()
+                && let Some(standard) = expr.as_any()
+                    .downcast_ref::<datafusion_physical_expr::window::StandardWindowExpr>()
+            {
+                return Ok(Arc::new(standard.with_frame_position(nth.frame_position(&physical_args)?)));
+            }
+            Ok(expr)
         }
         other => plan_err!("Invalid window expression '{other:?}'"),
     }

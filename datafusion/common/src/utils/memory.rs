@@ -21,7 +21,7 @@ use crate::error::_exec_datafusion_err;
 use crate::{HashSet, Result};
 use arrow::array::ArrayData;
 use arrow::record_batch::RecordBatch;
-use std::{mem::size_of, ptr::NonNull};
+use std::mem::size_of;
 
 /// Estimates the memory size required for a hash table prior to allocation.
 ///
@@ -131,14 +131,20 @@ pub fn estimate_memory_size<T>(num_elements: usize, fixed_size: usize) -> Result
 /// `Buffer`. This method provides temporary fix until the issue is resolved:
 /// <https://github.com/apache/arrow-rs/issues/6439>
 pub fn get_record_batch_memory_size(batch: &RecordBatch) -> usize {
-    // Store pointers to `Buffer`'s start memory address (instead of actual
-    // used data region's pointer represented by current `Array`)
-    let mut counted_buffers: HashSet<NonNull<u8>> = HashSet::new();
+    get_record_batch_memory_size_with_seen(batch, &mut HashSet::new())
+}
+
+/// Count each allocation once across a set of simultaneously live batches.
+/// Clear `seen` before dropping those batches, since addresses can be reused.
+pub fn get_record_batch_memory_size_with_seen(
+    batch: &RecordBatch,
+    seen: &mut HashSet<usize>,
+) -> usize {
     let mut total_size = 0;
 
     for array in batch.columns() {
         let array_data = array.to_data();
-        count_array_data_memory_size(&array_data, &mut counted_buffers, &mut total_size);
+        count_array_data_memory_size(&array_data, seen, &mut total_size);
     }
 
     total_size
@@ -147,18 +153,18 @@ pub fn get_record_batch_memory_size(batch: &RecordBatch) -> usize {
 /// Count the memory usage of `array_data` and its children recursively.
 fn count_array_data_memory_size(
     array_data: &ArrayData,
-    counted_buffers: &mut HashSet<NonNull<u8>>,
+    counted_buffers: &mut HashSet<usize>,
     total_size: &mut usize,
 ) {
     // Count memory usage for `array_data`
     for buffer in array_data.buffers() {
-        if counted_buffers.insert(buffer.data_ptr()) {
+        if counted_buffers.insert(buffer.data_ptr().as_ptr() as usize) {
             *total_size += buffer.capacity();
         } // Otherwise the buffer's memory is already counted
     }
 
     if let Some(null_buffer) = array_data.nulls()
-        && counted_buffers.insert(null_buffer.inner().inner().data_ptr())
+        && counted_buffers.insert(null_buffer.inner().inner().data_ptr().as_ptr() as usize)
     {
         *total_size += null_buffer.inner().inner().capacity();
     }

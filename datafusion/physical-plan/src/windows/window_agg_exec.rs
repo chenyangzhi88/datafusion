@@ -41,9 +41,10 @@ use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
-use datafusion_common::utils::{evaluate_partition_ranges, transpose};
+use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_common::{Result, assert_eq_or_internal_err};
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
 };
@@ -268,16 +269,31 @@ impl ExecutionPlan for WindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let keys = self.partition_by_sort_keys()?;
+        // Materialization already computes the exact partition ranges with
+        // the original sort expressions. Group IDs need no second proof
+        // about key types. Keep evaluation order across expressions.
+        let grouped = if let [expr] = self.window_expr.as_slice()
+            && !keys.is_empty()
+            && let Some(plain) = expr.as_any().downcast_ref::<super::PlainAggregateWindowExpr>()
+            && plain.is_unfiltered_partition()
+        {
+            Some((context.session_config().batch_size(),
+                MemoryConsumer::new("WindowAgg").register(context.memory_pool())))
+        } else {
+            None
+        };
         let input = self.input.execute(partition, context)?;
-        let stream = Box::pin(WindowAggStream::new(
+        let mut stream = WindowAggStream::new(
             Arc::clone(&self.schema),
             self.window_expr.clone(),
             input,
             BaselineMetrics::new(&self.metrics, partition),
-            self.partition_by_sort_keys()?,
+            keys,
             self.ordered_partition_by_indices.clone(),
-        )?);
-        Ok(stream)
+        )?;
+        stream.grouped = grouped;
+        Ok(Box::pin(stream))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -303,22 +319,12 @@ impl ExecutionPlan for WindowAggExec {
     }
 }
 
-/// Compute the window aggregate columns
-fn compute_window_aggregates(
-    window_expr: &[Arc<dyn WindowExpr>],
-    batch: &RecordBatch,
-) -> Result<Vec<ArrayRef>> {
-    window_expr
-        .iter()
-        .map(|window_expr| window_expr.evaluate(batch))
-        .collect()
-}
-
 /// stream for window aggregation plan
 pub struct WindowAggStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
     batches: Vec<RecordBatch>,
+    grouped: Option<(usize, MemoryReservation)>,
     finished: bool,
     window_expr: Vec<Arc<dyn WindowExpr>>,
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
@@ -346,6 +352,7 @@ impl WindowAggStream {
             schema,
             input,
             batches: vec![],
+            grouped: None,
             finished: false,
             window_expr,
             baseline_metrics,
@@ -354,11 +361,17 @@ impl WindowAggStream {
         })
     }
 
-    fn compute_aggregates(&self) -> Result<Option<RecordBatch>> {
+    fn compute_aggregates(&mut self) -> Result<Option<RecordBatch>> {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
 
-        let batch = concat_batches(&self.input.schema(), &self.batches)?;
+        let batch = if self.batches.len() == 1 && Arc::ptr_eq(&self.batches[0].schema(), &self.input.schema()) {
+            self.batches.pop().unwrap()
+        } else {
+            let batch = concat_batches(&self.input.schema(), &self.batches)?;
+            self.batches.clear();
+            batch
+        };
         if batch.num_rows() == 0 {
             return Ok(None);
         }
@@ -371,21 +384,63 @@ impl WindowAggStream {
         let partition_points =
             evaluate_partition_ranges(batch.num_rows(), &partition_by_sort_keys)?;
 
-        let mut partition_results = vec![];
-        // Calculate window cols
-        for partition_point in partition_points {
-            let length = partition_point.end - partition_point.start;
-            partition_results.push(compute_window_aggregates(
-                &self.window_expr,
-                &batch.slice(partition_point.start, length),
-            )?)
+        if let Some((batch_size, memory)) = &self.grouped
+            && partition_points.len() > 1
+            && partition_points.iter().any(|part| part.len() <= *batch_size)
+            && let Some(plain) = self.window_expr[0].as_any()
+                .downcast_ref::<super::PlainAggregateWindowExpr>()
+        {
+            let agg = plain.get_aggregate_expr();
+            let exact = super::closed::grouped(plain, &batch.schema());
+            // Complete ranges in input order, never partial aggregates. In
+            // particular a REAL transition can require ordered input and
+            // still handle several independent partitions in one update.
+            let ordered = if !exact && !agg.is_distinct() && agg.order_bys().is_empty()
+                && agg.fun().signature().volatility == datafusion_expr::Volatility::Immutable
+                && let [arg] = agg.expressions().as_slice()
+                && let Some(index) = super::closed::direct_column(arg.as_ref())
+                // Generic floating reductions need not use the same order
+                // or select the same NaN / signed zero as their scalar state.
+                && (agg.fun().requires_ordered_input() || !agg.field().data_type().is_floating())
+                && agg.groups_accumulator_supported()
+            {
+                batch.columns().get(index)
+            } else {
+                None
+            };
+            if exact || ordered.is_some() {
+                let mut groups = agg.create_groups_accumulator()?;
+                if ordered.is_none_or(|input| groups.supports_ordered_batch(input)) {
+                    let mut columns = batch.columns().to_vec();
+                    columns.push(super::closed::totals(
+                        plain, &batch, &partition_points, *batch_size, memory, groups.as_mut(),
+                    )?);
+                    return Ok(Some(RecordBatch::try_new(Arc::clone(&self.schema), columns)?));
+                }
+            }
         }
-        let columns = transpose(partition_results)
-            .iter()
-            .map(|elems| concat(&elems.iter().map(|x| x.as_ref()).collect::<Vec<_>>()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Result<Vec<ArrayRef>, ArrowError>>()?;
+
+        // Evaluate in partition-major order, retaining arrays by output
+        // column directly instead of allocating and transposing per-partition vectors.
+        let mut results = vec![Vec::<ArrayRef>::new(); self.window_expr.len()];
+        for range in partition_points {
+            let slice;
+            let input = if range.len() == batch.num_rows() {
+                &batch
+            } else {
+                slice = batch.slice(range.start, range.len());
+                &slice
+            };
+            for (expr, column) in self.window_expr.iter().zip(&mut results) {
+                column.push(expr.evaluate(input)?);
+            }
+        }
+        let columns = results.into_iter().map(|mut column| {
+            if column.len() == 1 {
+                return Ok(column.pop().unwrap());
+            }
+            concat(&column.iter().map(AsRef::as_ref).collect::<Vec<_>>())
+        }).collect::<Result<Vec<_>, ArrowError>>()?;
 
         // combine with the original cols
         // note the setup of window aggregates is that they newly calculated window

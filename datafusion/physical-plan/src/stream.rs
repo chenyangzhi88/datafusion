@@ -27,6 +27,7 @@ use super::metrics::ExecutionPlanMetricsSet;
 use super::metrics::{BaselineMetrics, SplitMetrics};
 use super::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use crate::displayable;
+#[cfg(test)]
 use crate::spill::get_record_batch_memory_size;
 
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
@@ -703,12 +704,13 @@ impl RecordBatchStream for BatchSplitStream {
 
 /// A stream that holds a memory reservation for its lifetime,
 /// shrinking the reservation as batches are consumed.
-/// The original reservation must have its batch sizes calculated using [`get_record_batch_memory_size`]
+/// Release sizes are supplied in reverse batch order, one per successful batch.
 /// On error, the reservation is *NOT* freed, until the stream is dropped.
 pub(crate) struct ReservationStream {
     schema: SchemaRef,
     inner: SendableRecordBatchStream,
     reservation: MemoryReservation,
+    releases: Vec<usize>,
 }
 
 impl ReservationStream {
@@ -716,11 +718,13 @@ impl ReservationStream {
         schema: SchemaRef,
         inner: SendableRecordBatchStream,
         reservation: MemoryReservation,
+        releases: Vec<usize>,
     ) -> Self {
         Self {
             schema,
             inner,
             reservation,
+            releases,
         }
     }
 }
@@ -738,8 +742,12 @@ impl Stream for ReservationStream {
             Poll::Ready(res) => {
                 match res {
                     Some(Ok(batch)) => {
-                        self.reservation
-                            .shrink(get_record_batch_memory_size(&batch));
+                        let Some(bytes) = self.releases.pop() else {
+                            return Poll::Ready(Some(datafusion_common::internal_err!(
+                                "Missing memory charge for sorted batch"
+                            )));
+                        };
+                        self.reservation.shrink(bytes);
                         Poll::Ready(Some(Ok(batch)))
                     }
                     Some(Err(err)) => Poll::Ready(Some(Err(err))),
@@ -1035,7 +1043,7 @@ mod test {
             as SendableRecordBatchStream;
 
         let mut res_stream =
-            ReservationStream::new(Arc::clone(&schema), inner, reservation);
+            ReservationStream::new(Arc::clone(&schema), inner, reservation, vec![batch2_size, batch1_size]);
 
         // Poll first batch
         let result1 = res_stream.next().await;
@@ -1085,7 +1093,7 @@ mod test {
             as SendableRecordBatchStream;
 
         let mut res_stream =
-            ReservationStream::new(Arc::clone(&schema), inner, reservation);
+            ReservationStream::new(Arc::clone(&schema), inner, reservation, vec![]);
 
         // Get the error
         let result = res_stream.next().await;

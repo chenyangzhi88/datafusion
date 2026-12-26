@@ -22,11 +22,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
-use crate::window::window_expr::{WindowFn, get_orderby_values};
+use crate::window::window_expr::{
+    WindowFn, get_orderby_values, partition_window_state, prefix_ranges,
+};
 use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
 
-use arrow::array::{ArrayRef, new_empty_array};
+use arrow::array::{ArrayRef, UInt32Builder, UInt64Builder, new_empty_array};
+use arrow::compute::take;
 use arrow::compute::kernels::sort::SortColumn;
 use arrow::datatypes::FieldRef;
 use arrow::record_batch::RecordBatch;
@@ -37,12 +40,14 @@ use datafusion_expr::window_state::{WindowAggState, WindowFrameContext};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 /// A window expr that takes the form of a [`StandardWindowFunctionExpr`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StandardWindowExpr {
     expr: Arc<dyn StandardWindowFunctionExpr>,
     partition_by: Vec<Arc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Arc<WindowFrame>,
+    // Validated RESPECT NULLS position. Zero keeps the ordinary evaluator.
+    frame_position: i64,
 }
 
 impl StandardWindowExpr {
@@ -58,7 +63,51 @@ impl StandardWindowExpr {
             partition_by: partition_by.to_vec(),
             order_by: order_by.to_vec(),
             window_frame,
+            frame_position: 0,
         }
+    }
+
+    /// Bind the signed, one-based position of an actual FIRST/LAST/NTH_VALUE
+    /// after validating its arguments. Never set for IGNORE NULLS.
+    pub fn with_frame_position(&self, position: i64) -> Self {
+        let mut expr = self.clone();
+        if position != i64::MIN {
+            expr.frame_position = position;
+        }
+        expr
+    }
+
+    /// The same predicate guards both open partitions and closed batches.
+    pub fn can_take_frame_values(&self, ty: &arrow::datatypes::DataType) -> bool {
+        use arrow::datatypes::DataType;
+        let frame = &self.window_frame;
+        self.frame_position != 0
+            && frame.exclusion.is_none()
+            && (frame.units == WindowFrameUnits::Rows
+                || (frame.units == WindowFrameUnits::Range
+                    && matches!(&frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null())
+                    && (frame.end_bound == WindowFrameBound::CurrentRow
+                        || frame.end_bound.is_unbounded())))
+            && (ty.primitive_width().is_some()
+                || matches!(ty, DataType::Utf8 | DataType::LargeUtf8
+                    | DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_)
+                    | DataType::Utf8View | DataType::BinaryView | DataType::Boolean))
+    }
+
+    /// Index into the original column. A clipped, empty or too short frame
+    /// contributes a null index, independent of the argument's validity.
+    #[inline]
+    pub fn frame_value_index(&self, range: &Range<usize>) -> Option<u32> {
+        let n = self.frame_position.unsigned_abs();
+        if n == 0 || n > range.len() as u64 {
+            return None;
+        }
+        let index = if self.frame_position > 0 {
+            range.start + (n as usize - 1)
+        } else {
+            range.end - n as usize
+        };
+        Some(index as u32)
     }
 
     /// Get StandardWindowFunction expr of StandardWindowExpr
@@ -164,17 +213,25 @@ impl WindowExpr for StandardWindowExpr {
             let mut window_frame_ctx =
                 WindowFrameContext::new(Arc::clone(&self.window_frame), sort_options);
             let mut last_range = Range { start: 0, end: 0 };
+            let mut prefixes = prefix_ranges(&self.window_frame, order_bys_ref, 0);
+            let mut indices = (num_rows > 1 && num_rows <= u32::MAX as usize
+                && n_args > 0 && self.can_take_frame_values(values[0].data_type()))
+                .then(|| UInt32Builder::with_capacity(num_rows));
             // We iterate on each row to calculate window frame range and and window function result
             for idx in 0..num_rows {
-                let range = window_frame_ctx.calculate_range(
-                    order_bys_ref,
-                    &last_range,
-                    num_rows,
-                    idx,
-                )?;
-                let value = evaluator.evaluate(&values, &range)?;
-                row_wise_results.push(value);
+                let range = match prefixes.as_mut().and_then(Iterator::next) {
+                    Some(prefix) => prefix,
+                    None => window_frame_ctx.calculate_range(order_bys_ref, &last_range, num_rows, idx)?,
+                };
+                if let Some(indices) = &mut indices {
+                    indices.append_option(self.frame_value_index(&range));
+                } else {
+                    row_wise_results.push(evaluator.evaluate(&values, &range)?);
+                }
                 last_range = range;
+            }
+            if let Some(mut indices) = indices {
+                return Ok(take(values[0].as_ref(), &indices.finish(), None)?);
             }
             ScalarValue::iter_to_array(row_wise_results)
         } else if evaluator.include_rank() {
@@ -208,18 +265,15 @@ impl WindowExpr for StandardWindowExpr {
         // group, which is faster than potentially creating a new one at every iteration
         let new_state = WindowAggState::new(out_type)?;
         for (partition_row, partition_batch_state) in partition_batches.iter() {
-            let window_state =
-                if let Some(window_state) = window_agg_state.get_mut(partition_row) {
-                    window_state
-                } else {
-                    let evaluator = self.expr.create_evaluator()?;
-                    window_agg_state
-                        .entry(partition_row.clone())
-                        .or_insert(WindowState {
-                            state: new_state.clone(),
-                            window_fn: WindowFn::Builtin(evaluator),
-                        })
-                };
+            let mut fresh = false;
+            let window_state = partition_window_state(window_agg_state, partition_row, || {
+                fresh = partition_batch_state.is_end;
+                let evaluator = self.expr.create_evaluator()?;
+                Ok(WindowState {
+                    state: new_state.clone(),
+                    window_fn: WindowFn::Builtin(evaluator),
+                })
+            })?;
             let evaluator = match &mut window_state.window_fn {
                 WindowFn::Builtin(evaluator) => evaluator,
                 _ => unreachable!(),
@@ -230,6 +284,22 @@ impl WindowExpr for StandardWindowExpr {
             let mut values = self.evaluate_args(batch_ref)?;
             let has_finite_range = !evaluator.uses_window_frame()
                 && self.has_finite_range_frame_bounds();
+            // A closed, previously unseen partition can use the same one-pass
+            // evaluator as WindowAggExec (e.g. LAG/LEAD). Preserve the stateful
+            // path for partial partitions, default columns and null-sensitive shifts.
+            if fresh
+                && !has_finite_range
+                && !evaluator.uses_window_frame()
+                && !evaluator.include_rank()
+                && evaluator.supports_bounded_execution()
+                && values.len() == 1
+                && values[0].null_count() == 0
+                && batch_ref.num_rows() > 1
+            {
+                let out = evaluator.evaluate_all(&values, batch_ref.num_rows())?;
+                state.update(&out, partition_batch_state)?;
+                continue;
+            }
             let order_bys = if evaluator.uses_window_frame()
                 || evaluator.include_rank()
                 || has_finite_range
@@ -251,6 +321,13 @@ impl WindowExpr for StandardWindowExpr {
             } else {
                 evaluator.is_causal()
             };
+            // Open partitions must keep the evaluator's counter and last
+            // peer. Consume transient ranks directly instead of accumulating
+            // a vector of ScalarValues and converting it in a second pass.
+            let mut ranks = (n_args == 0 && is_causal && !evaluator.uses_window_frame()
+                && !has_finite_range && *out_type == arrow::datatypes::DataType::UInt64
+                && num_rows > state.last_calculated_index + 1)
+                .then(|| UInt64Builder::with_capacity(num_rows - state.last_calculated_index));
             let mut validation_ctx = has_finite_range.then(|| {
                 (
                     WindowFrameContext::new(
@@ -260,11 +337,29 @@ impl WindowExpr for StandardWindowExpr {
                     Range { start: 0, end: 0 },
                 )
             });
+            let mut prefixes = if evaluator.uses_window_frame() {
+                prefix_ranges(&self.window_frame, order_bys_ref, state.last_calculated_index)
+            } else {
+                None
+            };
+            let pending = num_rows.saturating_sub(state.last_calculated_index);
+            let bulk = pending > 1 && num_rows <= u32::MAX as usize
+                && n_args > 0 && self.can_take_frame_values(values[0].data_type());
+            // Only memoize() can advance an unbounded start. Once it has
+            // been pruned the positive position is no longer in this batch.
+            let cached = bulk && self.frame_position > 0 && state.offset_pruned_rows > 0
+                && self.window_frame.start_bound.is_unbounded();
+            // A non-causal peer group may span many batches without a
+            // single ready row. Allocate only after passing the tail check.
+            let mut indices = None;
+            let mut repeats = 0;
             for idx in state.last_calculated_index..num_rows {
                 if let Some((ctx, range)) = &mut validation_ctx {
                     *range = ctx.calculate_range(order_bys_ref, range, num_rows, idx)?;
                 }
-                let frame_range = if evaluator.uses_window_frame() {
+                let frame_range = if let Some(prefix) = prefixes.as_mut().and_then(Iterator::next) {
+                    Ok(prefix)
+                } else if evaluator.uses_window_frame() {
                     state
                         .window_frame_ctx
                         .get_or_insert_with(|| {
@@ -293,10 +388,35 @@ impl WindowExpr for StandardWindowExpr {
                 }
                 // Update last range
                 state.window_frame_range = frame_range;
-                row_wise_results
-                    .push(evaluator.evaluate(&values, &state.window_frame_range)?);
+                if bulk {
+                    if cached {
+                        repeats += 1;
+                    } else {
+                        indices.get_or_insert_with(|| UInt32Builder::with_capacity(pending))
+                            .append_option(self.frame_value_index(&state.window_frame_range));
+                    }
+                    continue;
+                }
+                let value = evaluator.evaluate(&values, &state.window_frame_range)?;
+                if let Some(builder) = ranks.as_mut() {
+                    if let ScalarValue::UInt64(rank) = value {
+                        builder.append_option(rank);
+                        continue;
+                    }
+                    // Preserve the ordinary conversion/error path for a UDF
+                    // returning a different scalar (including untyped NULL).
+                    row_wise_results.extend(builder.finish().iter().map(ScalarValue::UInt64));
+                    ranks = None;
+                }
+                row_wise_results.push(value);
             }
-            let out_col = if row_wise_results.is_empty() {
+            let out_col: ArrayRef = if repeats > 0 {
+                evaluator.evaluate(&values, &state.window_frame_range)?.to_array_of_size(repeats)?
+            } else if let Some(mut indices) = indices {
+                take(values[0].as_ref(), &indices.finish(), None)?
+            } else if let Some(mut ranks) = ranks {
+                Arc::new(ranks.finish())
+            } else if row_wise_results.is_empty() {
                 new_empty_array(out_type)
             } else if row_wise_results.len() == 1 {
                 // fast path when the result only has a single row
@@ -328,7 +448,7 @@ impl WindowExpr for StandardWindowExpr {
                     .map(|e| e.reverse())
                     .collect::<Vec<_>>(),
                 Arc::new(self.window_frame.reverse()),
-            )) as _
+            ).with_frame_position(-self.frame_position)) as _
         })
     }
 

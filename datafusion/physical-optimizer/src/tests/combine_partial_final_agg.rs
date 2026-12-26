@@ -79,10 +79,13 @@ pub(crate) fn row<'a>(
     expression: &'a Arc<dyn PhysicalExpr>,
     batch: &'a RecordBatch,
     _: &'a Arc<ConfigOptions>,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<ArrayRef>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<ArrayRef>>> + Send + 'a>> {
     Box::pin(async move {
+        if batch.num_rows() > 1 {
+            return Ok(None);
+        }
         assert_eq!(batch.num_rows(), 1);
-        expression.evaluate(batch)?.into_array(1)
+        expression.evaluate(batch)?.into_array(1).map(Some)
     })
 }
 pub(crate) fn pair(two_keys: bool, ordered: bool) -> Arc<dyn ExecutionPlan> {
@@ -291,8 +294,10 @@ fn empty_mask_equivalence_keeps_expression_null_filter_and_grouping_set_guards()
         PhysicalGroupBy::new(vec![], vec![], vec![vec![]], true),
         PhysicalGroupBy::new(vec![], vec![], vec![], true),
     ] {
-        assert!(!check(&final_group, &forbidden));
-        assert!(!check(&forbidden, &input_group));
+        for plain in [&final_group, &input_group] {
+            assert!(!check(plain, &forbidden));
+            assert!(!check(&forbidden, plain));
+        }
     }
     let null_group = PhysicalGroupBy::new(
         vec![],

@@ -510,6 +510,17 @@ pub enum ScalarExecutionRole {
 /// let expr = add_one.call(vec![col("a")]);
 /// ```
 pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
+    /// Optional lossless filter on the leading binary sort key of a unary
+    /// function. A missing threshold value represents SQL NULL. Retain
+    /// ties and return None unless the whole batch is free of diagnostics.
+    fn topk_candidates(
+        &self, _input: &arrow::array::ArrayRef, _field: &FieldRef,
+        _threshold: Option<&[u8]>, _options: arrow::compute::SortOptions,
+        _resources: &ConfigOptions,
+    ) -> Result<Option<arrow::array::BooleanArray>> {
+        Ok(None)
+    }
+
     /// Execution constraints of this actual callable at the selected arity.
     fn execution_role(&self, _argument_count: usize) -> ScalarExecutionRole {
         ScalarExecutionRole::Ordinary

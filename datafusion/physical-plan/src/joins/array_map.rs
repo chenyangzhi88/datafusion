@@ -106,7 +106,7 @@ pub struct ArrayMap {
     // min val in buildSide
     offset: u64,
     // next[buildSideIdx] -> next matching valIdxInBuildSide + 1; 0 for end of chain.
-    // If next is empty, it means there are no duplicate keys (no conflicts).
+    // If next is empty, there is at most one required match per key.
     // It uses the same chain-based conflict resolution as [`JoinHashMapType`].
     next: Vec<u32>,
     num_of_distinct_key: usize,
@@ -162,7 +162,9 @@ impl ArrayMap {
     /// Note: This function processes only the non-null values in the input `array`,
     /// ignoring any rows where the key is `NULL`.
     ///
-    pub(crate) fn try_new(array: &ArrayRef, min_val: u64, max_val: u64) -> Result<Self> {
+    pub(crate) fn try_new(
+        array: &ArrayRef, min_val: u64, max_val: u64, existence_only: bool,
+    ) -> Result<Self> {
         let range = max_val.wrapping_sub(min_val);
         if range >= usize::MAX as u64 {
             return internal_err!("ArrayMap key range is too large to be allocated.");
@@ -180,7 +182,8 @@ impl ArrayMap {
                 min_val,
                 &mut data,
                 &mut next,
-                &mut num_of_distinct_key
+                &mut num_of_distinct_key,
+                existence_only
             )
         )?;
 
@@ -198,6 +201,7 @@ impl ArrayMap {
         data: &mut [u32],
         next: &mut Vec<u32>,
         num_of_distinct_key: &mut usize,
+        existence_only: bool,
     ) -> Result<()>
     where
         T::Native: AsPrimitive<u64>,
@@ -212,13 +216,13 @@ impl ArrayMap {
                     return internal_err!("failed build Array idx >= data.len()");
                 }
 
-                if data[idx] != 0 {
-                    if next.is_empty() {
-                        *next = vec![0; array.len()]
-                    }
-                    next[i] = data[idx]
-                } else {
+                if data[idx] == 0 {
                     *num_of_distinct_key += 1;
+                } else if !existence_only {
+                    if next.is_empty() {
+                        *next = vec![0; array.len()];
+                    }
+                    next[i] = data[idx];
                 }
                 data[idx] = (i) as u32 + 1;
             }
@@ -243,6 +247,25 @@ impl ArrayMap {
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
     ) -> Result<Option<MapOffset>> {
+        self.lookup_indices(
+            prob_side_keys,
+            limit,
+            current_offset,
+            false,
+            probe_indices,
+            build_indices,
+        )
+    }
+
+    pub(super) fn lookup_indices(
+        &self,
+        prob_side_keys: &[ArrayRef],
+        limit: usize,
+        current_offset: MapOffset,
+        probe_only: bool,
+        probe_indices: &mut Vec<u32>,
+        build_indices: &mut Vec<u64>,
+    ) -> Result<Option<MapOffset>> {
         if prob_side_keys.len() != 1 {
             return internal_err!(
                 "ArrayMap expects 1 join key, but got {}",
@@ -258,6 +281,7 @@ impl ArrayMap {
                 array,
                 limit,
                 current_offset,
+                probe_only,
                 probe_indices,
                 build_indices
             )
@@ -269,6 +293,7 @@ impl ArrayMap {
         array: &ArrayRef,
         limit: usize,
         current_offset: MapOffset,
+        probe_only: bool,
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
     ) -> Result<Option<MapOffset>>
@@ -280,16 +305,18 @@ impl ArrayMap {
 
         let arr = array.as_primitive::<T>();
 
-        let have_null = arr.null_count() > 0;
+        let nulls = arr.nulls().filter(|n| n.null_count() != 0);
 
-        if self.next.is_empty() {
+        // Each occupied slot is an exact integer key match. With no residual
+        // predicate a probe-side existence test needs only the chain head.
+        if self.next.is_empty() || probe_only {
             for prob_idx in current_offset.0..arr.len() {
-                if build_indices.len() == limit {
+                if probe_indices.len() == limit {
                     return Ok(Some((prob_idx, None)));
                 }
 
                 // short circuit
-                if have_null && arr.is_null(prob_idx) {
+                if nulls.is_some_and(|n| n.is_null(prob_idx)) {
                     continue;
                 }
                 // SAFETY: prob_idx is guaranteed to be within bounds by the loop range.
@@ -301,7 +328,9 @@ impl ArrayMap {
                 {
                     continue;
                 }
-                build_indices.push((self.data[idx_in_build_side] - 1) as u64);
+                if !probe_only {
+                    build_indices.push((self.data[idx_in_build_side] - 1) as u64);
+                }
                 probe_indices.push(prob_idx as u32);
             }
             Ok(None)
@@ -337,7 +366,7 @@ impl ArrayMap {
                     return Ok(Some((prob_side_idx, None)));
                 }
 
-                if arr.is_null(prob_side_idx) {
+                if nulls.is_some_and(|n| n.is_null(prob_side_idx)) {
                     continue;
                 }
 
@@ -419,7 +448,7 @@ mod tests {
     #[test]
     fn test_array_map_limit_offset_duplicate_elements() -> Result<()> {
         let build: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2]));
-        let map = ArrayMap::try_new(&build, 1, 2)?;
+        let map = ArrayMap::try_new(&build, 1, 2, false)?;
         let probe = [Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef];
 
         let mut prob_idx = Vec::new();
@@ -450,7 +479,7 @@ mod tests {
     #[test]
     fn test_array_map_with_limit_and_misses() -> Result<()> {
         let build: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-        let map = ArrayMap::try_new(&build, 1, 2)?;
+        let map = ArrayMap::try_new(&build, 1, 2, false)?;
         let probe = [Arc::new(Int32Array::from(vec![10, 1, 2])) as ArrayRef];
 
         let (mut p_idx, mut b_idx) = (vec![], vec![]);
@@ -483,7 +512,7 @@ mod tests {
     #[test]
     fn test_array_map_with_build_duplicates_and_misses() -> Result<()> {
         let build_array: ArrayRef = Arc::new(Int32Array::from(vec![1, 1]));
-        let array_map = ArrayMap::try_new(&build_array, 1, 1)?;
+        let array_map = ArrayMap::try_new(&build_array, 1, 1, false)?;
         // prob: 10(m), 1(h1, h2), 20(m), 1(h1, h2)
         let probe_array: ArrayRef = Arc::new(Int32Array::from(vec![10, 1, 20, 1]));
         let prob_side_keys = [probe_array];
@@ -513,7 +542,7 @@ mod tests {
         let min_val = -5_i128;
         let max_val = 10_i128;
 
-        let array_map = ArrayMap::try_new(&build_array, min_val as u64, max_val as u64)?;
+        let array_map = ArrayMap::try_new(&build_array, min_val as u64, max_val as u64, false)?;
 
         // Probe array
         let probe_array: ArrayRef = Arc::new(Int64Array::from(vec![0, -5, 10, -1]));

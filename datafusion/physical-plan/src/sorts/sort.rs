@@ -41,7 +41,9 @@ use crate::sorts::observation::{
 };
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
+use datafusion_common::utils::memory::get_record_batch_memory_size_with_seen;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
+use crate::spill::task::SpillTask;
 use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::stream::ReservationStream;
@@ -52,7 +54,7 @@ use crate::{
     ExecutionPlanProperties, Partitioning, PlanProperties, SendableRecordBatchStream, Statistics,
 };
 
-use arrow::array::{Array, RecordBatch, RecordBatchOptions, StringViewArray};
+use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::config::SpillCompression;
@@ -462,42 +464,56 @@ impl ExternalSorter {
     /// the `globally_sorted_batches` (also its memory reservation) afterwards.
     async fn consume_and_spill_append(
         &mut self,
-        globally_sorted_batches: &mut Vec<RecordBatch>,
-    ) -> Result<()> {
+        globally_sorted_batches: &mut Vec<(RecordBatch, usize)>,
+        seen: &mut datafusion_common::HashSet<usize>,
+        stream: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream> {
         if globally_sorted_batches.is_empty() {
-            return Ok(());
+            return Ok(stream);
         }
-
-        // Lazily initialize the in-progress spill file
-        if self.in_progress_spill_file.is_none() {
-            self.in_progress_spill_file =
-                Some((self.spill_manager.create_in_progress_file("Sorting")?, 0));
-        }
-
-        Self::organize_stringview_arrays(globally_sorted_batches)?;
-
-        debug!("Spilling sort data of ExternalSorter to disk whilst inserting");
-
-        let batches_to_spill = std::mem::take(globally_sorted_batches);
-        self.reservation.free();
-
-        let (in_progress_file, max_record_batch_size) =
-            self.in_progress_spill_file.as_mut().ok_or_else(|| {
-                internal_datafusion_err!("In-progress spill file should be initialized")
-            })?;
-
-        for batch in batches_to_spill {
-            in_progress_file.append_batch(&batch)?;
-
-            *max_record_batch_size = (*max_record_batch_size).max(batch.get_sliced_size()?);
-        }
-
-        assert_or_internal_err!(
-            globally_sorted_batches.is_empty(),
-            "This function consumes globally_sorted_batches, so it should be empty after taking."
-        );
-
-        Ok(())
+        let batches = std::mem::take(globally_sorted_batches);
+        let mut buffers = std::mem::take(seen);
+        let manager = self.spill_manager.clone();
+        let current = self.in_progress_spill_file.take();
+        let reservation = self.reservation.take();
+        // The last batch may have failed admission. Keep its producing
+        // stream (and any shared buffers it accounts for) until writeback.
+        let (file, stream, cleared) = SpillTask::spawn(move || {
+            let held = reservation;
+            let mut batches = batches;
+            // Admission counts each allocation on first use. Reverse the same
+            // traversal to release it on last use, plus each batch's own slice
+            // allowance. The tail may be unadmitted: only seed the set with
+            // its buffers and let the reservation drop release any remainder.
+            buffers.clear();
+            let ((tail, charge), earlier) = batches.split_last_mut().expect("nonempty spill");
+            *charge = 0;
+            if !earlier.is_empty() {
+                get_record_batch_memory_size_with_seen(tail, &mut buffers);
+                for (batch, bytes) in earlier.iter_mut().rev() {
+                    *bytes = get_reserved_bytes_for_record_batch_size(
+                        get_record_batch_memory_size_with_seen(batch, &mut buffers),
+                        *bytes,
+                    );
+                }
+                buffers.clear();
+            }
+            let (mut file, mut largest) = match current {
+                Some(file) => file,
+                None => (manager.create_in_progress_file("Sorting")?, 0),
+            };
+            for (batch, release) in batches {
+                largest = largest.max(file.append_measured(&batch, RecordBatch::get_sliced_size)?);
+                drop(batch);
+                if release != 0 {
+                    held.shrink(release);
+                }
+            }
+            Ok(((file, largest), stream, buffers))
+        }).await?;
+        *seen = cleared;
+        self.in_progress_spill_file = Some(file);
+        Ok(stream)
     }
 
     /// Finishes the in-progress spill file and moves it to the finished spill files.
@@ -506,7 +522,7 @@ impl ExternalSorter {
             .in_progress_spill_file
             .take()
             .ok_or_else(|| internal_datafusion_err!("Should be called after `spill_append`"))?;
-        let spill_file = in_progress_file.finish()?;
+        let spill_file = SpillTask::spawn(move || in_progress_file.finish()).await?;
 
         if let Some(spill_file) = spill_file {
             self.finished_spill_files.push(SortedSpillFile {
@@ -514,66 +530,6 @@ impl ExternalSorter {
                 max_record_batch_memory,
             });
         }
-
-        Ok(())
-    }
-
-    /// Reconstruct `globally_sorted_batches` to organize the payload buffers of each
-    /// `StringViewArray` in sequential order by calling `gc()` on them.
-    ///
-    /// Note this is a workaround until <https://github.com/apache/arrow-rs/issues/7185> is
-    /// available
-    ///
-    /// # Rationale
-    /// After (merge-based) sorting, all batches will be sorted into a single run,
-    /// but physically this sorted run is chunked into many small batches. For
-    /// `StringViewArray`s inside each sorted run, their inner buffers are not
-    /// re-constructed by default, leading to non-sequential payload locations
-    /// (permutated by `interleave()` Arrow kernel). A single payload buffer might
-    /// be shared by multiple `RecordBatch`es.
-    /// When writing each batch to disk, the writer has to write all referenced buffers,
-    /// because they have to be read back one by one to reduce memory usage. This
-    /// causes extra disk reads and writes, and potentially execution failure.
-    ///
-    /// # Example
-    /// Before sorting:
-    /// batch1 -> buffer1
-    /// batch2 -> buffer2
-    ///
-    /// sorted_batch1 -> buffer1
-    ///               -> buffer2
-    /// sorted_batch2 -> buffer1
-    ///               -> buffer2
-    ///
-    /// Then when spilling each batch, the writer has to write all referenced buffers
-    /// repeatedly.
-    fn organize_stringview_arrays(globally_sorted_batches: &mut Vec<RecordBatch>) -> Result<()> {
-        let mut organized_batches = Vec::with_capacity(globally_sorted_batches.len());
-
-        for batch in globally_sorted_batches.drain(..) {
-            let mut new_columns: Vec<Arc<dyn Array>> = Vec::with_capacity(batch.num_columns());
-
-            let mut arr_mutated = false;
-            for array in batch.columns() {
-                if let Some(string_view_array) = array.as_any().downcast_ref::<StringViewArray>() {
-                    let new_array = string_view_array.gc();
-                    new_columns.push(Arc::new(new_array));
-                    arr_mutated = true;
-                } else {
-                    new_columns.push(Arc::clone(array));
-                }
-            }
-
-            let organized_batch = if arr_mutated {
-                RecordBatch::try_new(batch.schema(), new_columns)?
-            } else {
-                batch
-            };
-
-            organized_batches.push(organized_batch);
-        }
-
-        *globally_sorted_batches = organized_batches;
 
         Ok(())
     }
@@ -606,29 +562,30 @@ impl ExternalSorter {
         // 'global' here refers to all buffered batches when the memory limit is
         // reached. This variable will buffer the sorted batches after
         // sort-preserving merge and incrementally append to spill files.
-        let mut globally_sorted_batches: Vec<RecordBatch> = vec![];
+        let mut globally_sorted_batches = vec![];
 
+        let mut seen = datafusion_common::HashSet::new();
         while let Some(batch) = sorted_stream.next().await {
             let batch = batch?;
-            let sorted_size = get_reserved_bytes_for_record_batch(&batch)?;
+            let sliced = batch.sort_output_size()?;
+            let sorted_size = get_reserved_bytes_for_record_batch_size(
+                get_record_batch_memory_size_with_seen(&batch, &mut seen),
+                sliced,
+            );
+            globally_sorted_batches.push((batch, sliced));
             if self.reservation.try_grow(sorted_size).is_err() {
                 // Although the reservation is not enough, the batch is
                 // already in memory, so it's okay to combine it with previously
                 // sorted batches, and spill together.
-                globally_sorted_batches.push(batch);
-                self.consume_and_spill_append(&mut globally_sorted_batches)
-                    .await?; // reservation is freed in spill()
-            } else {
-                globally_sorted_batches.push(batch);
+                sorted_stream = self.consume_and_spill_append(
+                    &mut globally_sorted_batches, &mut seen, sorted_stream,
+                ).await?;
             }
         }
 
-        // Drop early to free up memory reserved by the sorted stream, otherwise the
-        // upcoming `self.reserve_memory_for_merge()` may fail due to insufficient memory.
-        drop(sorted_stream);
-
-        self.consume_and_spill_append(&mut globally_sorted_batches)
-            .await?;
+        drop(self.consume_and_spill_append(
+            &mut globally_sorted_batches, &mut seen, sorted_stream,
+        ).await?);
         self.spill_finish().await?;
 
         // Sanity check after spilling
@@ -808,12 +765,14 @@ impl ExternalSorter {
             // Using try_resize avoids a release-then-reacquire cycle, which
             // matters for MemoryPool implementations where grow/shrink have
             // non-trivial cost (e.g. JNI calls in Comet).
-            let total_sorted_size: usize = sorted_batches
-                .iter()
-                .map(get_record_batch_memory_size)
-                .sum();
+            // A take can retain the same payload in every chunk. Charge it
+            // to the last chunk that references it, and release in FIFO order.
+            let mut seen = datafusion_common::HashSet::new();
+            let releases: Vec<_> = sorted_batches.iter().rev()
+                .map(|batch| get_record_batch_memory_size_with_seen(batch, &mut seen))
+                .collect();
             reservation
-                .try_resize(total_sorted_size)
+                .try_resize(releases.iter().sum())
                 .map_err(Self::err_with_oom_context)?;
 
             // This receipt is supplied only for a final single run, after
@@ -831,6 +790,7 @@ impl ExternalSorter {
                     futures::stream::iter(sorted_batches.into_iter().map(Ok)),
                 )),
                 reservation,
+                releases,
             )) as SendableRecordBatchStream)
         })
         .try_flatten()
@@ -923,7 +883,7 @@ pub(crate) fn get_reserved_bytes_for_record_batch_size(
 /// This will just call `get_reserved_bytes_for_record_batch_size` with the
 /// memory size of the record batch and its sliced size.
 pub(crate) fn get_reserved_bytes_for_record_batch(batch: &RecordBatch) -> Result<usize> {
-    batch.get_sliced_size().map(|sliced_size| {
+    batch.sort_output_size().map(|sliced_size| {
         get_reserved_bytes_for_record_batch_size(get_record_batch_memory_size(batch), sliced_size)
     })
 }

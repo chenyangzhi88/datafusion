@@ -136,6 +136,9 @@ impl WindowUDFImpl for Ntile {
 
         if scalar_n.is_unsigned() {
             let n = get_unsigned_integer(&scalar_n)?;
+            if n == 0 {
+                return exec_err!("NTILE requires a positive integer");
+            }
             Ok(Box::new(NtileEvaluator { n }))
         } else {
             let n: i64 = get_signed_integer(&scalar_n)?;
@@ -171,12 +174,17 @@ impl PartitionEvaluator for NtileEvaluator {
         _values: &[ArrayRef],
         num_rows: usize,
     ) -> Result<ArrayRef> {
-        let num_rows = num_rows as u64;
-        let mut vec: Vec<u64> = Vec::new();
-        let n = u64::min(self.n, num_rows);
-        for i in 0..num_rows {
-            let res = i * n / num_rows;
-            vec.push(res + 1)
+        let mut vec = Vec::with_capacity(num_rows);
+        if num_rows != 0 {
+            // MySQL Item_ntile gives the first remainder buckets one
+            // extra row each. No multiplication by the row index.
+            let buckets = self.n.min(num_rows as u64) as usize;
+            let width = num_rows / buckets;
+            let extra = num_rows % buckets;
+            for bucket in 0..buckets {
+                let size = width + usize::from(bucket < extra);
+                vec.extend(std::iter::repeat_n(bucket as u64 + 1, size));
+            }
         }
         Ok(Arc::new(UInt64Array::from(vec)))
     }

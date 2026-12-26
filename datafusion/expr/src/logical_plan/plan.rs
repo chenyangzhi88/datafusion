@@ -2446,11 +2446,22 @@ impl SubqueryAlias {
             DFSchema::try_from_qualified_schema(alias.clone(), schema)?
                 .with_functional_dependencies(func_dependencies)?,
         );
-        Ok(SubqueryAlias {
-            input: plan,
+        Ok(Self::new_with_schema(plan, alias, schema))
+    }
+
+    /// Create a new SubqueryAlias using the specified output schema.
+    /// The caller must have resolved duplicate column names and qualified
+    /// the output fields with `alias` as in [Self::try_new].
+    pub fn new_with_schema(
+        input: Arc<LogicalPlan>,
+        alias: TableReference,
+        schema: DFSchemaRef,
+    ) -> Self {
+        Self {
+            input,
             alias,
             schema,
-        })
+        }
     }
 }
 

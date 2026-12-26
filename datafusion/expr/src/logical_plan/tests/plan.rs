@@ -10,7 +10,7 @@ impl crate::UserDefinedLogicalNodeCore for DecorrelationIdentityFixture {
     fn schema(&self) -> &DFSchemaRef { self.input.schema() }
     fn expressions(&self) -> Vec<Expr> { vec![] }
     fn decorrelation_transparent_input(&self) -> Option<&LogicalPlan> { Some(&self.input) }
-    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt_for_explain(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "identity")
     }
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> Result<Self> {
@@ -29,7 +29,7 @@ impl crate::UserDefinedLogicalNodeCore for DecorrelationOpaqueFixture {
     fn inputs(&self) -> Vec<&LogicalPlan> { vec![&self.input] }
     fn schema(&self) -> &DFSchemaRef { self.input.schema() }
     fn expressions(&self) -> Vec<Expr> { vec![] }
-    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt_for_explain(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "NativeSourceBoundary")
     }
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> Result<Self> {
@@ -1592,7 +1592,7 @@ fn grouping_id_width_keeps_primitive_boundaries_and_widens_one_key() {
 
 #[test]
 fn projection_derives_fields_and_validates_names_before_propagating_dependencies()
--> datafusion_common::Result<()> {
+-> Result<()> {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field};

@@ -83,6 +83,44 @@ fn immutable_buffer_owner_survives_slice_nulls_and_last_column_only() -> Result<
 }
 
 #[test]
+fn underestimated_dictionary_capacity_grows_or_releases_the_reservation() -> Result<()> {
+    use arrow::array::{DictionaryArray, Int32Array};
+
+    let values: ArrayRef = Arc::new(StringArray::from(vec!["one", "two"]));
+    for limit in [4096, 65536] {
+        let pool = bounded_pool(limit);
+        let reservation = MemoryConsumer::new("dictionary keys").register(&pool);
+        let mut keys = Vec::with_capacity(4096);
+        keys.extend([1_i32, 0]);
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(keys),
+            Arc::clone(&values),
+        )?);
+        let capacity = dictionary.to_data().buffers()[0].capacity();
+        let estimate = array_construction_bound(dictionary.data_type(), 2, 0)?;
+        assert!(capacity > estimate);
+        reservation.try_grow(estimate)?;
+        let result = retain_array_allocations(
+            vec![dictionary],
+            reservation,
+            std::slice::from_ref(&values),
+        );
+        if limit < capacity {
+            assert!(matches!(
+                result,
+                Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+            ));
+        } else {
+            let output = result?;
+            assert_eq!(pool.reserved(), capacity + ALLOCATION_OWNER_BYTES);
+            drop(output);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_input_dictionary_and_nested_buffers_keep_the_original_owner() -> Result<()> {
     use arrow::array::{DictionaryArray, Int32Array};
     let pool = bounded_pool(1 << 20);
@@ -602,5 +640,66 @@ fn test_create_take_indices() -> Result<()> {
     let take_indices = create_take_indices(&length_array, 6);
     let expected = Int64Array::from(vec![0, 0, 1, 1, 1, 2]);
     assert_eq!(take_indices, expected);
+    Ok(())
+}
+
+#[test]
+fn constructed_views_pay_once_per_block_and_per_retained_reference() -> Result<()> {
+    use arrow::array::StringViewArray;
+
+    let array = {
+        let blocks = (0..20)
+            .map(|i| {
+                let value = format!("{i}:{}", "s".repeat(4096));
+                StringViewArray::from(vec![value.as_str()])
+            })
+            .collect::<Vec<_>>();
+        let inputs = blocks.iter().map(|b| b as &dyn Array).collect::<Vec<_>>();
+        arrow::compute::concat(&inputs)?
+    };
+    let (bytes, views) = {
+        let data = array.to_data();
+        assert_eq!(data.buffers().len(), 21);
+        let bytes = data.buffers().iter().map(|b| b.capacity().max(b.len())).sum::<usize>();
+        (bytes, data.buffers().len())
+    };
+    let pool = bounded_pool(1 << 20);
+    let reservation = MemoryConsumer::new("concat").register(&pool);
+    reservation.try_grow(20 * 16)?;
+    let mut outputs = retain_constructed_arrays(
+        vec![Arc::clone(&array), array], reservation, std::iter::empty(),
+    )?;
+    assert_eq!(pool.reserved(), bytes + views * 2 * ALLOCATION_OWNER_BYTES);
+    drop(outputs.pop());
+    assert_eq!(pool.reserved(), bytes + views * 2 * ALLOCATION_OWNER_BYTES);
+    drop(outputs);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn constructed_slice_charges_full_capacity_or_returns_resource_error() -> Result<()> {
+    let large = "x".repeat(32768);
+    let array: ArrayRef = Arc::new(StringArray::from(vec![large.as_str(), "short"]));
+    let slice = array.slice(1, 1);
+    drop(array);
+    let bytes = slice.to_data().buffers().iter()
+        .map(|b| b.capacity().max(b.len()) + ALLOCATION_OWNER_BYTES)
+        .sum::<usize>();
+    let small = bounded_pool(bytes - 1);
+    let grant = MemoryConsumer::new("short slice").register(&small);
+    grant.try_grow(64)?;
+    assert!(matches!(
+        retain_constructed_arrays(vec![Arc::clone(&slice)], grant, std::iter::empty()),
+        Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(small.reserved(), 0);
+    let pool = bounded_pool(bytes + 1024);
+    let grant = MemoryConsumer::new("slice capacity").register(&pool);
+    let kept = retain_constructed_arrays(vec![slice], grant, std::iter::empty())?;
+    assert_eq!(pool.reserved(), bytes);
+    assert_eq!(kept[0].as_string::<i32>().value(0), "short");
+    drop(kept);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

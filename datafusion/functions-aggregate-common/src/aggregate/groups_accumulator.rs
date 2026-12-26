@@ -22,6 +22,8 @@ pub mod accumulate;
 pub mod bool_op;
 pub mod nulls;
 pub mod prim_op;
+#[cfg(test)]
+mod tests;
 
 use std::mem::{size_of, size_of_val};
 
@@ -198,37 +200,26 @@ impl GroupsAccumulatorAdapter {
 
         assert_eq!(values[0].len(), group_indices.len());
 
-        // figure out which input rows correspond to which groups.
-        // Note that self.state.indices starts empty for all groups
-        // (it is cleared out below)
-        for (idx, group_index) in group_indices.iter().enumerate() {
-            self.states[*group_index].indices.push(idx as u32);
-        }
-
-        // groups_with_rows holds a list of group indexes that have
-        // any rows that need to be accumulated, stored in order of
-        // group_index
-
-        let mut groups_with_rows = vec![];
-
-        // batch_indices holds indices into values, each group is contiguous
-        let mut batch_indices = vec![];
-
-        // offsets[i] is index into batch_indices where the rows for
-        // group_index i starts
-        let mut offsets = vec![0];
-
-        let mut offset_so_far = 0;
-        for (group_index, state) in self.states.iter_mut().enumerate() {
-            let indices = &state.indices;
+        // The first row for a group enrolls it once. Keep the previous
+        // callback/error order without visiting inactive states. Indices
+        // inside each group stay in input order, including filtered rows.
+        let mut groups_with_rows = Vec::new();
+        for (idx, &group_index) in group_indices.iter().enumerate() {
+            let indices = &mut self.states[group_index].indices;
             if indices.is_empty() {
-                continue;
+                groups_with_rows.push(group_index);
             }
+            indices.push(idx as u32);
+        }
+        groups_with_rows.sort_unstable();
 
-            groups_with_rows.push(group_index);
-            batch_indices.extend_from_slice(indices);
-            offset_so_far += indices.len();
-            offsets.push(offset_so_far);
+        let mut batch_indices = Vec::with_capacity(group_indices.len());
+        let mut offsets = Vec::with_capacity(groups_with_rows.len() + 1);
+        offsets.push(0);
+        for &group_index in &groups_with_rows {
+            // Empty the scratch before any fallible take/filter/callback.
+            batch_indices.append(&mut self.states[group_index].indices);
+            offsets.push(batch_indices.len());
         }
         let batch_indices = batch_indices.into();
 
@@ -256,9 +247,6 @@ impl GroupsAccumulatorAdapter {
             )?;
             f(state.accumulator.as_mut(), &values_to_accumulate)?;
 
-            // clear out the state so they are empty for next
-            // iteration
-            state.indices.clear();
             sizes_post += state.size();
         }
 

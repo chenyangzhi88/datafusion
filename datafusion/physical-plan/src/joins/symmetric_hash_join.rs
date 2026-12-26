@@ -934,7 +934,7 @@ pub(crate) fn build_side_determined_results(
         let empty_probe_batch = RecordBatch::new_empty(probe_schema);
         // Build the final result from the indices of build and probe sides:
         build_batch_from_indices(
-            output_schema.as_ref(),
+            output_schema,
             &build_hash_joiner.input_buffer,
             &empty_probe_batch,
             &build_indices,

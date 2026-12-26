@@ -400,7 +400,100 @@ impl SlidingMaxAccumulator {
     }
 }
 
+// Keep the same two stacks and ScalarValue comparison as singleton
+// update/retract. Only the array views and per-frame conversion disappear.
+macro_rules! primitive_frames {
+    ($op:ident, $queue:ident) => {
+        fn try_rolling_frames(
+            &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+            frames: Option<datafusion_expr::RollingFrames<'_>>, mut last: std::ops::Range<usize>,
+        ) -> Result<Option<ArrayRef>> {
+            use arrow::array::Array;
+            if rows.is_empty() || rows.end > input.len() || frames.map_or(last.start != 0 || last.end != rows.start, |f| !f.fits(input.len(), &rows, &last))
+                || self.$op.data_type() != *input.data_type()
+            {
+                return Ok(None);
+            }
+            macro_rules! run {
+                ($ty:ty, $value:ident) => { run!($ty, $value, ScalarValue::$value) };
+                ($ty:ty, $value:ident, $make:expr) => {{
+                    let Some(array) = input.as_any().downcast_ref::<arrow::array::PrimitiveArray<$ty>>() else {
+                        return Ok(None);
+                    };
+                    let mut out = arrow::array::PrimitiveBuilder::<$ty>::with_capacity(rows.len())
+                        .with_data_type(input.data_type().clone());
+                    for (i, row) in rows.enumerate() {
+                        let frame = frames.map_or(0..row + 1, |f| f.at(i));
+                        if let Some(f) = frames { f.check(i)?; }
+                        let (start, end) = (frame.start, frame.end);
+                        if !last.is_empty() && start >= last.end {
+                            for (offset, i) in (last.clone()).enumerate() {
+                                if offset != 0 && let Some(f) = frames { f.check(offset)?; }
+                                if array.is_valid(i) {
+                                    self.$queue.pop();
+                                }
+                            }
+                            last = start..start;
+                        }
+                        let (leave, enter) = if last.is_empty() {
+                            (start, start)
+                        } else {
+                            (last.start, last.end)
+                        };
+                        for (offset, i) in (enter..end).enumerate() {
+                            if offset != 0 && let Some(f) = frames { f.check(offset)?; }
+                            if array.is_valid(i) {
+                                self.$queue.push(($make)(Some(array.value(i))));
+                            }
+                        }
+                        for (offset, i) in (leave..start.min(last.end)).enumerate() {
+                            if offset != 0 && let Some(f) = frames { f.check(offset)?; }
+                            if array.is_valid(i) {
+                                self.$queue.pop();
+                            }
+                        }
+                        let value = match self.$queue.$op() {
+                            Some(ScalarValue::$value(v, ..)) => *v,
+                            None => None,
+                            _ => return internal_err!("Sliding extremum changed its value type"),
+                        };
+                        out.append_option(value);
+                        self.$op = ($make)(value);
+                        last = start..end;
+                    }
+                    Ok(Some(std::sync::Arc::new(out.finish())))
+                }};
+            }
+            match input.data_type() {
+                DataType::Int8 => run!(Int8Type, Int8),
+                DataType::Int16 => run!(Int16Type, Int16),
+                DataType::Int32 => run!(Int32Type, Int32),
+                DataType::Int64 => run!(Int64Type, Int64),
+                DataType::UInt8 => run!(UInt8Type, UInt8),
+                DataType::UInt16 => run!(UInt16Type, UInt16),
+                DataType::UInt32 => run!(UInt32Type, UInt32),
+                DataType::UInt64 => run!(UInt64Type, UInt64),
+                DataType::Float32 => run!(Float32Type, Float32),
+                DataType::Float64 => run!(Float64Type, Float64),
+                DataType::Date32 => run!(arrow::datatypes::Date32Type, Date32),
+                DataType::Date64 => run!(arrow::datatypes::Date64Type, Date64),
+                DataType::Timestamp(TimeUnit::Second, tz) => run!(TimestampSecondType, TimestampSecond, |v| ScalarValue::TimestampSecond(v, tz.clone())),
+                DataType::Timestamp(TimeUnit::Millisecond, tz) => run!(TimestampMillisecondType, TimestampMillisecond, |v| ScalarValue::TimestampMillisecond(v, tz.clone())),
+                DataType::Timestamp(TimeUnit::Microsecond, tz) => run!(TimestampMicrosecondType, TimestampMicrosecond, |v| ScalarValue::TimestampMicrosecond(v, tz.clone())),
+                DataType::Timestamp(TimeUnit::Nanosecond, tz) => run!(TimestampNanosecondType, TimestampNanosecond, |v| ScalarValue::TimestampNanosecond(v, tz.clone())),
+                DataType::Decimal32(p, s) => run!(Decimal32Type, Decimal32, |v| ScalarValue::Decimal32(v, *p, *s)),
+                DataType::Decimal64(p, s) => run!(Decimal64Type, Decimal64, |v| ScalarValue::Decimal64(v, *p, *s)),
+                DataType::Decimal128(p, s) => run!(Decimal128Type, Decimal128, |v| ScalarValue::Decimal128(v, *p, *s)),
+                DataType::Decimal256(p, s) => run!(Decimal256Type, Decimal256, |v| ScalarValue::Decimal256(v, *p, *s)),
+                _ => Ok(None),
+            }
+        }
+    };
+}
+
 impl Accumulator for SlidingMaxAccumulator {
+    primitive_frames!(max, moving_max);
+
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for idx in 0..values[0].len() {
             let val = ScalarValue::try_from_array(&values[0], idx)?;
@@ -697,6 +790,8 @@ impl SlidingMinAccumulator {
 }
 
 impl Accumulator for SlidingMinAccumulator {
+    primitive_frames!(min, moving_min);
+
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![self.min.clone()])
     }

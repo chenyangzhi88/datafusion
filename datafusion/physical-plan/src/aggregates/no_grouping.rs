@@ -36,7 +36,7 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::async_scalar_function::AsyncFuncExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
 use futures::stream::BoxStream;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -522,7 +522,57 @@ pub(super) fn bind_ordered_arguments(
         .collect()
 }
 
+/// Only unfiltered arguments may be probed. Transition order is a separate
+/// decision made by every accumulator before the first update.
+pub(super) async fn ordered_columns(
+    batch: &RecordBatch,
+    expressions: &[Vec<Arc<dyn PhysicalExpr>>],
+    filters: &[Option<Arc<dyn PhysicalExpr>>],
+    options: &Arc<datafusion_common::config::ConfigOptions>,
+    reservation: &MemoryReservation,
+    evaluator: Option<super::OrderedAggregateInputEvaluator>,
+) -> Result<Option<(Vec<Option<arrow::array::ArrayRef>>, MemoryReservation)>> {
+    if batch.num_rows() <= 1
+        || evaluator.is_none() && !expressions.iter().zip(filters).any(|(args, filter)| {
+            filter.is_none() && matches!(args.as_slice(), [arg] if arg.as_any().is::<Column>())
+        })
+    {
+        return Ok(None);
+    }
+    let memory = reservation.new_empty();
+    memory.try_grow(
+        expressions
+            .len()
+            .saturating_mul(size_of::<Option<arrow::array::ArrayRef>>()),
+    )?;
+    let mut columns = Vec::with_capacity(expressions.len());
+    for (arguments, filter) in expressions.iter().zip(filters) {
+        let column = match (arguments.as_slice(), filter) {
+            ([argument], None) => {
+                if let Some(column) = argument.as_any().downcast_ref::<Column>() {
+                    batch.columns().get(column.index()).cloned()
+                } else if let Some(evaluate) = evaluator {
+                    evaluate(argument, batch, options).await?
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if column
+            .as_ref()
+            .is_some_and(|array| array.len() != batch.num_rows())
+        {
+            return internal_err!("ordered aggregate argument changed batch length");
+        }
+        columns.push(column);
+    }
+    Ok(Some((columns, memory)))
+}
+
 pub(super) async fn request_ordered_arguments(
+    column: Option<&arrow::array::ArrayRef>,
+    offset: usize,
     arguments: &[Arc<dyn PhysicalExpr>],
     asynchronous: &[Option<AsyncFuncExpr>],
     row: &RecordBatch,
@@ -543,10 +593,15 @@ pub(super) async fn request_ordered_arguments(
                 internal_datafusion_err!("ordered aggregate row argument allocation")
             })?,
     )?;
+    if let Some(array) = column {
+        return Ok(vec![array.slice(offset, 1)]);
+    }
     let mut values = Vec::with_capacity(arguments.len());
     for (expression, asynchronous) in arguments.iter().zip(asynchronous) {
         if let Some(evaluate) = evaluator {
-            values.push(evaluate(expression, row, options).await?);
+            values.push(evaluate(expression, row, options).await?.ok_or_else(|| {
+                internal_datafusion_err!("ordered argument declined a single row")
+            })?);
             continue;
         }
         let value = if let Some(asynchronous) = asynchronous {
@@ -621,7 +676,9 @@ pub(super) async fn ordered_filter_passes(
         return Ok(true);
     };
     let value = if let Some(evaluate) = evaluator {
-        datafusion_expr::ColumnarValue::Array(evaluate(filter, row, options).await?)
+        datafusion_expr::ColumnarValue::Array(evaluate(filter, row, options).await?.ok_or_else(|| {
+            internal_datafusion_err!("ordered filter declined a single row")
+        })?)
     } else if let Some(asynchronous) = asynchronous {
         asynchronous
             .invoke_with_args(row, Arc::clone(options))
@@ -650,15 +707,30 @@ async fn aggregate_batch_ordered(
     evaluator: Option<super::OrderedAggregateInputEvaluator>,
 ) -> Result<usize> {
     let mut allocated = 0usize;
-    for row in 0..batch.num_rows() {
-        let row = batch.slice(row, 1);
-        for ((((accumulator, expressions), asynchronous), filter), asynchronous_filter) in
+    let columns = ordered_columns(batch, expressions, filters, options, reservation, evaluator).await?;
+    if let Some((arrays, _)) = &columns
+        && arrays.len() == accumulators.len()
+        && accumulators.iter().zip(arrays).all(|(acc, column)| {
+            column.as_ref().is_some_and(|input| acc.supports_ordered_batch(input))
+        })
+    {
+        for (acc, input) in accumulators.iter_mut().zip(arrays.iter().flatten()) {
+            let before = acc.size();
+            acc.update_batch(std::slice::from_ref(input))?;
+            allocated += acc.size().saturating_sub(before);
+        }
+        return Ok(allocated);
+    }
+    for offset in 0..batch.num_rows() {
+        let row = batch.slice(offset, 1);
+        for (index, ((((accumulator, expressions), asynchronous), filter), asynchronous_filter)) in
             accumulators
                 .iter_mut()
                 .zip(expressions)
                 .zip(asynchronous)
                 .zip(filters)
                 .zip(asynchronous_filters)
+                .enumerate()
         {
             let scratch = reservation.new_empty();
             if !ordered_filter_passes(
@@ -674,6 +746,8 @@ async fn aggregate_batch_ordered(
                 continue;
             }
             let values = request_ordered_arguments(
+                columns.as_ref().and_then(|(arrays, _)| arrays[index].as_ref()),
+                offset,
                 expressions,
                 asynchronous,
                 &row,

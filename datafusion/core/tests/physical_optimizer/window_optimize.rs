@@ -32,6 +32,46 @@ mod test {
     use datafusion_physical_plan::{ExecutionPlan, InputOrderMode, common};
     use std::sync::Arc;
 
+    #[test]
+    fn builtin_frame_position_requires_respect_nulls_and_supported_bounds() -> Result<()> {
+        use datafusion::execution::context::ExecutionProps;
+        use datafusion::physical_planner::create_window_expr;
+        use datafusion_common::{ScalarValue, ToDFSchema};
+        use datafusion_expr::expr::{NullTreatment, WindowFunction};
+        use datafusion_expr::{Expr, WindowFrameBound, WindowFrameUnits};
+        use datafusion_functions_window::nth_value::first_value_udwf;
+        use datafusion_physical_expr::window::StandardWindowExpr;
+
+        let schema = mock_data()?.schema().to_dfschema()?;
+        let key = datafusion_expr::col("a");
+        for (ignore, offset) in [(false, false), (true, false), (false, true)] {
+            let mut call = WindowFunction::new(first_value_udwf(), vec![datafusion_expr::col("b")]);
+            call.params.order_by = vec![key.clone().sort(true, true)];
+            call.params.window_frame = if offset {
+                WindowFrame::new_bounds(
+                    WindowFrameUnits::Range,
+                    WindowFrameBound::Preceding(ScalarValue::Int32(Some(1))),
+                    WindowFrameBound::CurrentRow,
+                )
+            } else {
+                WindowFrame::new(Some(false))
+            };
+            call.params.null_treatment = ignore.then_some(NullTreatment::IgnoreNulls);
+            let expr = create_window_expr(
+                &Expr::from(call).alias("f"), &schema, &ExecutionProps::new(),
+            )?;
+            let standard = expr.as_any().downcast_ref::<StandardWindowExpr>().unwrap();
+            assert_eq!(standard.can_take_frame_values(&DataType::Int32), !ignore && !offset);
+            if !ignore && !offset {
+                assert_eq!(standard.frame_value_index(&(1..4)), Some(1));
+                let reversed = expr.get_reverse_expr().unwrap();
+                let reversed = reversed.as_any().downcast_ref::<StandardWindowExpr>().unwrap();
+                assert_eq!(reversed.frame_value_index(&(1..4)), Some(3));
+            }
+        }
+        Ok(())
+    }
+
     /// Test case for <https://github.com/apache/datafusion/issues/16308>
     #[tokio::test]
     async fn test_window_constant_aggregate() -> Result<()> {

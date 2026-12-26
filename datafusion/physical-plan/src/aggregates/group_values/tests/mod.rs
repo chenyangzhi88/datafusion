@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod multi_group_by;
 mod short;

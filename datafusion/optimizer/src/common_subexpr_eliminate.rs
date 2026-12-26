@@ -724,6 +724,9 @@ impl CSEController for ExprCSEController<'_> {
             Expr::Literal(..)
                 | Expr::Column(..)
                 | Expr::ScalarVariable(..)
+                // Window inputs can be projected below the window. The
+                // result itself only exists above that relational boundary.
+                | Expr::WindowFunction(..)
                 | Expr::Alias(..)
                 | Expr::Wildcard { .. }
         );

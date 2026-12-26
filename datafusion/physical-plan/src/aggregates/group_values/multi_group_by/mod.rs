@@ -426,12 +426,16 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     ) -> Result<()> {
         let n_rows = cols[0].len();
 
-        // tracks to which group each of the input rows belongs
-        groups.clear();
+        // A miss sets the id immediately. Hits are all assigned by the
+        // equality pass or by collision resolution before returning.
         groups.resize(n_rows, usize::MAX);
 
         let mut batch_hashes = mem::take(&mut self.hashes_buffer);
-        batch_hashes.clear();
+        // The first non-null primitive writes every lane. Nulls can leave
+        // lanes untouched, so retain the zero seed for all other cases.
+        if !cols[0].data_type().is_integer() || cols[0].null_count() != 0 {
+            batch_hashes.clear();
+        }
         batch_hashes.resize(n_rows, 0);
         create_hashes(cols, &self.random_state, &mut batch_hashes)?;
 
@@ -501,25 +505,30 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
         let mut group_values_len = self.group_values[0].len();
         for (row, &target_hash) in batch_hashes.iter().enumerate() {
-            let entry = self
-                .map
-                .find(target_hash, |(exist_hash, _)| target_hash == *exist_hash);
-
-            let Some((_, group_index_view)) = entry else {
-                // 1. Bucket not found case
-                // Build `new inlined group index view`
-                let current_group_idx = group_values_len;
-                let group_index_view =
-                    GroupIndexView::new_inlined(current_group_idx as u64);
-
-                // Insert the `group index view` and its hash into `map`
-                // for hasher function, use precomputed hash value
+            // Reuse the vacant slot on a miss. At capacity, keep the
+            // accounted growth policy and never grow on a hit.
+            let new_group = || GroupIndexView::new_inlined(group_values_len as u64);
+            let entry = if self.map.len() < self.map.capacity() {
+                use hashbrown::hash_table::Entry;
+                match self.map.entry(target_hash, |v| v.0 == target_hash, |v| v.0) {
+                    Entry::Occupied(slot) => Some(slot.get().1),
+                    Entry::Vacant(slot) => {
+                        slot.insert((target_hash, new_group()));
+                        None
+                    }
+                }
+            } else if let Some(entry) = self.map.find(target_hash, |v| v.0 == target_hash) {
+                Some(entry.1)
+            } else {
                 self.map.insert_accounted(
-                    (target_hash, group_index_view),
-                    |(hash, _)| *hash,
+                    (target_hash, new_group()),
+                    |v| v.0,
                     &mut self.map_size,
                 );
-
+                None
+            };
+            let Some(group_index_view) = entry else {
+                let current_group_idx = group_values_len;
                 // Add row index to `vectorized_append_row_indices`
                 self.vectorized_operation_buffers
                     .append_row_indices

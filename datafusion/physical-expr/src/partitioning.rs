@@ -19,7 +19,7 @@
 
 use crate::{
     EquivalenceProperties, PhysicalExpr, equivalence::ProjectionMapping,
-    expressions::UnKnownColumn, physical_exprs_equal,
+    expressions::UnKnownColumn, physical_exprs_contains, physical_exprs_equal,
 };
 use datafusion_physical_expr_common::physical_expr::format_physical_expr_list;
 use std::fmt;
@@ -182,11 +182,9 @@ impl Partitioning {
             return false;
         }
 
-        subset_exprs.iter().all(|subset_expr| {
-            superset_exprs
-                .iter()
-                .any(|superset_expr| subset_expr.eq(superset_expr))
-        })
+        subset_exprs
+            .iter()
+            .all(|expr| physical_exprs_contains(superset_exprs, expr))
     }
 
     #[deprecated(since = "52.0.0", note = "Use satisfaction instead")]
@@ -737,6 +735,8 @@ mod tests {
 
     #[test]
     fn test_partitioning_unknown() -> Result<()> {
+        use crate::equivalence::{EquivalenceClass, EquivalenceGroup};
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
@@ -748,6 +748,12 @@ mod tests {
             Arc::new(Column::new_with_schema("b", &schema)?);
         let unknown: Arc<dyn PhysicalExpr> = Arc::new(UnKnownColumn::new("dropped"));
         let eq_properties = EquivalenceProperties::new(Arc::clone(&schema));
+        let group = EquivalenceGroup::new([EquivalenceClass::new([
+            Arc::clone(&col_a),
+            Arc::clone(&unknown),
+        ])]);
+        assert!(group.get_equivalence_class(&unknown).is_none());
+        assert!(group.get_equivalence_class(&col_a).is_some());
 
         let test_cases = vec![
             (
@@ -764,6 +770,16 @@ mod tests {
                 "Hash([a, b]) vs Hash([unknown])",
                 Partitioning::Hash(vec![Arc::clone(&col_a), Arc::clone(&col_b)], 4),
                 Distribution::HashPartitioned(vec![Arc::clone(&unknown)]),
+                PartitioningSatisfaction::NotSatisfied,
+                PartitioningSatisfaction::NotSatisfied,
+            ),
+            (
+                "Hash([unknown]) vs Hash([unknown, a])",
+                Partitioning::Hash(vec![Arc::clone(&unknown)], 4),
+                Distribution::HashPartitioned(vec![
+                    Arc::clone(&unknown),
+                    Arc::clone(&col_a),
+                ]),
                 PartitioningSatisfaction::NotSatisfied,
                 PartitioningSatisfaction::NotSatisfied,
             ),

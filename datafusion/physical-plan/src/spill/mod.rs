@@ -20,6 +20,7 @@
 pub(crate) mod in_progress_spill_file;
 pub(crate) mod spill_manager;
 pub mod spill_pool;
+pub(crate) mod task;
 
 // Moved for refactor, re-export to keep the public API stable
 pub use datafusion_common::utils::memory::get_record_batch_memory_size;
@@ -346,6 +347,10 @@ fn get_max_alignment_for_schema(schema: &Schema) -> usize {
 
 #[cfg(test)]
 mod tests {
+    mod in_progress_spill_file;
+    mod spill_pool;
+    mod task;
+
     use super::in_progress_spill_file::InProgressSpillFile;
     use super::*;
     use crate::common::collect;

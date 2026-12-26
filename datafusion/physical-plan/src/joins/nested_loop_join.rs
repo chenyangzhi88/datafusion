@@ -55,7 +55,7 @@ use arrow::array::{
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::{
-    BatchCoalescer, concat_batches, filter, filter_record_batch, not, take,
+    BatchCoalescer, filter, filter_record_batch, not, take,
 };
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -767,7 +767,7 @@ async fn collect_left_input(
     let schema = stream.schema();
 
     // Load all batches and count the rows
-    let (batches, metrics, reservation) = stream
+    let (batches, metrics, mut reservation) = stream
         .try_fold(
             (Vec::new(), join_metrics, reservation),
             |(mut batches, metrics, reservation), batch| async {
@@ -785,7 +785,10 @@ async fn collect_left_input(
         )
         .await?;
 
-    let merged_batch = concat_batches(&schema, &batches)?;
+    // The tiled and unmatched paths consume the original left schema directly.
+    let merged_batch = crate::joins::utils::concat_join_batches::<{ i32::MAX as usize }>(
+        &schema, batches.iter(), None, &mut reservation, &metrics.build_mem_used,
+    )?;
 
     // Reserve memory for visited_left_side bitmap if required by join type
     let visited_left_side = if with_visited_left_side {

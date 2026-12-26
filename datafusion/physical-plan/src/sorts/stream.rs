@@ -293,8 +293,9 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
 /// requesting the next. Once all rows have been yielded, the original batch
 /// and index array are dropped to free memory.
 ///
-/// The caller must reserve `sizeof(batch) + sizeof(one chunk)` for this iterator,
-/// and free the reservation once the iterator is depleted.
+/// Aggregate spill reserves the input, the full UInt32 permutation, and the
+/// larger of the initial index workspace and one output chunk. The reservation
+/// is released when the iterator is dropped, including on a write failure.
 pub(crate) struct IncrementalSortIterator {
     batch: RecordBatch,
     expressions: LexOrdering,
@@ -343,6 +344,15 @@ impl Iterator for IncrementalSortIterator {
                     Ok(indices) => indices,
                     Err(e) => return Some(Err(e.into())),
                 };
+                // A complete, already ordered run needs no gather. Never
+                // return slices for smaller chunks: each must own its buffers.
+                if self.batch.num_rows() <= self.batch_size
+                    && indices.values().iter().enumerate().all(|(i, &v)| i == v as usize)
+                    && self.batch.columns().iter().all(|a| a.offset() == 0)
+                {
+                    let empty = RecordBatch::new_empty(self.batch.schema());
+                    return Some(Ok(mem::replace(&mut self.batch, empty)));
+                }
                 self.indices = Some(indices);
 
                 // Call again, this time it will hit the Some(indices) branch and return the first batch

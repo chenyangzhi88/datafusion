@@ -620,7 +620,8 @@ impl LimitOptions {
     }
 }
 
-/// Borrowed one-row scalar evaluation for the same raw aggregate owner.
+/// Multi-row calls are speculative, with None requesting the original
+/// one-row schedule. One-row calls must always evaluate the actual row.
 ///
 /// This optional logical input is not another expression factory or
 /// execution registry and carries no native, Field or root authority.
@@ -629,7 +630,7 @@ pub type OrderedAggregateInputEvaluator =
         &'a Arc<dyn PhysicalExpr>,
         &'a RecordBatch,
         &'a Arc<ConfigOptions>,
-    ) -> futures::future::BoxFuture<'a, Result<ArrayRef>>;
+    ) -> futures::future::BoxFuture<'a, Result<Option<ArrayRef>>>;
 
 /// Hash aggregate execution plan.
 #[derive(Debug, Clone)]
@@ -1079,7 +1080,8 @@ impl AggregateExec {
         &self.input_order_mode
     }
 
-    fn statistics_inner(&self, child_statistics: &Statistics) -> Result<Statistics> {
+    /// Reuse the input estimate collected during a bottom-up planning pass.
+    pub fn statistics_from_input(&self, child_statistics: &Statistics) -> Result<Statistics> {
         // TODO stats: group expressions:
         // - once expressions will be able to compute their own stats, use it here
         // - case where we group by on a column for which with have the `distinct` stat
@@ -1451,7 +1453,7 @@ impl ExecutionPlan for AggregateExec {
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
         let child_statistics = self.input().partition_statistics(partition)?;
-        self.statistics_inner(&child_statistics)
+        self.statistics_from_input(&child_statistics)
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -2302,9 +2304,12 @@ mod tests {
                 .build()?,
         )];
 
+        let ordering = order::GroupOrdering::None.size();
         let task_ctx = if spill {
-            // set to an appropriate value to trigger spill
-            new_spill_ctx(2, 1600)
+            // Three UInt32 keys reserve 128 * 4 + 3 * 2 bytes. Four
+            // indices and AVG counts add 32 bytes each. Force EmitEarly
+            // on the first batch, before the large key vector is split.
+            new_spill_ctx(2, ordering + 560)
         } else {
             Arc::new(TaskContext::default())
         };
@@ -2348,7 +2353,24 @@ mod tests {
             }
         };
 
-        let merge = Arc::new(CoalescePartitionsExec::new(partial_aggregate));
+        // Use the exact five states checked above. Re-running Partial
+        // alongside Final in the fair pool would give both the same share:
+        // a budget forcing early emission cannot also sort the first spill.
+        let merge: Arc<dyn ExecutionPlan> = if spill {
+            // The ordered [2, 3] run fits one sort batch. Its zero-copy
+            // spill retains 512 + 32 + 32 bytes, requiring 2 * 576 just
+            // to reopen file one. Two files need at least 1152 + 2*40,
+            // above the old spill threshold 64 + 2*(512+4+32) + 32.
+            // Keep the five states in order but split [2, 3, 4] / [2, 3].
+            // Three keys force the sorter to gather compact batches.
+            let schema = partial_aggregate.schema();
+            let states = concat_batches(&schema, &result)?;
+            assert_eq!(states.num_rows(), 5);
+            let batches = vec![states.slice(0, 3), states.slice(3, 2)];
+            TestMemoryExec::try_new_exec(&[batches], schema, None)?
+        } else {
+            Arc::new(CoalescePartitionsExec::new(partial_aggregate))
+        };
 
         let final_grouping_set = grouping_set.as_final();
 
@@ -2366,8 +2388,13 @@ mod tests {
         assert!(final_stats.total_byte_size.get_value().is_some());
 
         let task_ctx = if spill {
-            // enlarge memory limit to let the final aggregation finish
-            new_spill_ctx(2, 2600)
+            // 64-bit, excluding ordering. UInt32 values and direct slots
+            // charge 512 + 6. AVG charges 32 for counts (Float64Type is
+            // zero-sized), and four indices charge 32. Including spill
+            // headroom the first reservation is 2*(512+6+32)+32 = 1132.
+            // After clear, sorting needs 512+32+32 + 2*(4+8+8) = 616.
+            // Pick inside [616, 1132), with room for both compact runs.
+            new_spill_ctx(2, ordering + 1024)
         } else {
             Arc::clone(&task_ctx)
         };
@@ -2397,9 +2424,9 @@ mod tests {
         let spilled_rows = metrics.spilled_rows().unwrap();
 
         if spill {
-            // When spilling, the output rows metrics become partial output size + final output size
-            // This is because final aggregation starts while partial aggregation is still emitting
+            // Five state rows written to spill files, then three final rows.
             assert_eq!(8, output_rows);
+            assert_eq!(5, spilled_rows);
 
             assert!(spill_count > 0);
             assert!(spilled_bytes > 0);
@@ -3544,7 +3571,9 @@ mod tests {
     #[tokio::test]
     async fn test_aggregate_with_spill_if_necessary() -> Result<()> {
         // test with spill
-        run_test_with_spill_pool_if_necessary(2_000, true).await?;
+        // MIN adds a four-entry f64 vector. With sort headroom the
+        // first batch charges 2 * (512 + 6 + 32 + 32) + 32 = 1196.
+        run_test_with_spill_pool_if_necessary(order::GroupOrdering::None.size() + 1120, true).await?;
         // test without spill
         run_test_with_spill_pool_if_necessary(20_000, false).await?;
         Ok(())

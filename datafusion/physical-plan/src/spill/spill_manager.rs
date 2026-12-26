@@ -17,13 +17,14 @@
 
 //! Define the `SpillManager` struct, which is responsible for reading and writing `RecordBatch`es to raw files based on the provided configurations.
 
+use super::task::SpillTask;
 use super::{SpillReaderStream, in_progress_spill_file::InProgressSpillFile};
 use crate::coop::cooperative;
 use crate::{common::spawn_buffered, metrics::SpillMetrics};
-use arrow::array::StringViewArray;
+use arrow::array::ArrayData;
+use arrow::datatypes::DataType;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{DataFusionError, Result, config::SpillCompression};
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_execution::disk_manager::RefCountedTempFile;
@@ -39,7 +40,7 @@ use std::sync::Arc;
 /// For example, all records within the same spill file are ordered according to a specific order.
 #[derive(Debug, Clone)]
 pub struct SpillManager {
-    env: Arc<RuntimeEnv>,
+    pub(super) env: Arc<RuntimeEnv>,
     pub(crate) metrics: SpillMetrics,
     schema: SchemaRef,
     /// Number of batches to buffer in memory during disk reads
@@ -94,6 +95,7 @@ impl SpillManager {
     /// message if file creation fails. The file can be used to append batches
     /// incrementally and then finish the file when done.
     pub fn create_in_progress_file(&self, request_msg: &str) -> Result<InProgressSpillFile> {
+        super::task::check_cancelled()?;
         let temp_file = self.env.disk_manager.create_tmp_file(request_msg)?;
         if let Some((metrics, _)) = &self.observation {
             metrics.temporary_files.add(1);
@@ -124,7 +126,6 @@ impl SpillManager {
     }
 
     /// Spill an iterator of `RecordBatch`es to disk and return the spill file and the size of the largest batch in memory
-    /// Note that this expects the caller to provide *non-sliced* batches, so the memory calculation of each batch is accurate.
     pub(crate) fn spill_record_batch_iter_and_return_max_batch_memory(
         &self,
         mut iter: impl Iterator<Item = Result<impl Borrow<RecordBatch>>>,
@@ -140,10 +141,8 @@ impl SpillManager {
             if borrowed.num_rows() == 0 {
                 return Ok(());
             }
-            in_progress_file.append_batch(borrowed)?;
-
-            max_record_batch_size =
-                max_record_batch_size.max(get_record_batch_memory_size(borrowed));
+            let size = in_progress_file.append_measured(borrowed, RecordBatch::get_sliced_size)?;
+            max_record_batch_size = max_record_batch_size.max(size);
             Result::<_, DataFusionError>::Ok(())
         })?;
 
@@ -155,24 +154,29 @@ impl SpillManager {
     /// Spill a stream of `RecordBatch`es to disk and return the spill file and the size of the largest batch in memory
     pub(crate) async fn spill_record_batch_stream_and_return_max_batch_memory(
         &self,
-        stream: &mut SendableRecordBatchStream,
-        request_description: &str,
+        mut stream: SendableRecordBatchStream,
+        request_description: &'static str,
     ) -> Result<Option<(RefCountedTempFile, usize)>> {
         use futures::StreamExt;
 
-        let mut in_progress_file = self.create_in_progress_file(request_description)?;
-
+        let manager = self.clone();
+        let mut writer = SpillTask::spawn(move || {
+            manager.create_in_progress_file(request_description)
+        }).await?;
         let mut max_record_batch_size = 0;
-
-        while let Some(batch) = stream.next().await {
-            let batch = batch?;
-            in_progress_file.append_batch(&batch)?;
-
-            max_record_batch_size = max_record_batch_size.max(batch.get_sliced_size()?);
+        while let Some(batch) = stream.next().await.transpose()? {
+            // No read-ahead: run admission may use the entire budget, and
+            // a write failure must precede the next input poll. The stream
+            // keeps the run reservations live even if our waiter disappears.
+            let (file, input, size) = SpillTask::spawn(move || {
+                let size = writer.append_measured(&batch, RecordBatch::get_sliced_size)?;
+                Ok((writer, stream, size))
+            }).await?;
+            writer = file;
+            stream = input;
+            max_record_batch_size = max_record_batch_size.max(size);
         }
-
-        let file = in_progress_file.finish()?;
-
+        let file = SpillTask::spawn(move || writer.finish()).await?;
         Ok(file.map(|f| (f, max_record_batch_size)))
     }
 
@@ -221,34 +225,33 @@ impl SpillManager {
 }
 
 pub(crate) trait GetSlicedSize {
-    /// Returns the size of the `RecordBatch` when sliced.
-    /// Note: if multiple arrays or even a single array share the same data buffers, we may double count each buffer.
-    /// Therefore, make sure we call gc() or organize_stringview_arrays() before using this method.
+    /// Buffers allocated by take. View payloads stay shared with the input.
+    fn sort_output_size(&self) -> Result<usize>;
+
+    /// Size on readback, including the payloads written by IPC.
     fn get_sliced_size(&self) -> Result<usize>;
 }
 
 impl GetSlicedSize for RecordBatch {
-    fn get_sliced_size(&self) -> Result<usize> {
-        let mut total = 0;
-        for array in self.columns() {
-            let data = array.to_data();
-            total += data.get_slice_memory_size()?;
+    fn sort_output_size(&self) -> Result<usize> {
+        self.columns().iter().try_fold(0, |total, array| {
+            Ok(total + array.to_data().get_slice_memory_size()?)
+        })
+    }
 
-            // While StringViewArray holds large data buffer for non inlined string, the Arrow layout (BufferSpec)
-            // does not include any data buffers. Currently, ArrayData::get_slice_memory_size()
-            // under-counts memory size by accounting only views buffer although data buffer is cloned during slice()
-            //
-            // Therefore, we manually add the sum of the lengths used by all non inlined views
-            // on top of the sliced size for views buffer. This matches the intended semantics of
-            // "bytes needed if we materialized exactly this slice into fresh buffers".
-            // This is a workaround until https://github.com/apache/arrow-rs/issues/8230
-            if let Some(sv) = array.as_any().downcast_ref::<StringViewArray>() {
-                for buffer in sv.data_buffers() {
-                    total += buffer.capacity();
-                }
+    fn get_sliced_size(&self) -> Result<usize> {
+        // Arrow's layout includes view descriptors but not variadic buffers.
+        // IPC writes each occurrence, including nested views, independently.
+        fn payload(data: &ArrayData) -> usize {
+            if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+                return data.buffers()[1..].iter().map(|b| b.len()).sum();
             }
+            data.child_data().iter().map(payload).sum()
         }
-        Ok(total)
+        self.columns().iter().try_fold(0, |total, array| {
+            let data = array.to_data();
+            Ok(total + data.get_slice_memory_size()? + payload(&data))
+        })
     }
 }
 
@@ -292,11 +295,14 @@ mod tests {
         )
         .unwrap();
 
-        // We did not slice the batch, so these two memory size should be equal
-        assert_eq!(
-            batch.get_sliced_size().unwrap(),
-            get_record_batch_memory_size(&batch)
-        );
+        // A take allocates descriptors only. IPC uses the initialized
+        // payload, not the builder's unused block capacity.
+        assert_eq!(batch.sort_output_size()?, 16 * array_length);
+        let serialized = 16 * array_length + long_len * (array_length / 2);
+        assert_eq!(batch.get_sliced_size()?, serialized);
+        let data = batch.column(0).to_data();
+        assert_eq!(get_record_batch_memory_size(&batch),
+            data.buffers().iter().map(|b| b.capacity()).sum::<usize>());
 
         // Slice the batch into half
         let half_batch = batch.slice(0, array_length / 2);

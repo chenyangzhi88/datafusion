@@ -42,8 +42,8 @@ use crate::joins::hash_join::stream::{
 };
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
 use crate::joins::utils::{
-    OnceAsync, OnceFut, asymmetric_join_output_partitioning, reorder_output_after_swap,
-    swap_join_projection, update_hash,
+    OnceAsync, OnceFut, asymmetric_join_output_partitioning, concat_join_batches,
+    reorder_output_after_swap, swap_join_projection, update_hash,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
 use crate::metrics::{Count, MetricBuilder};
@@ -66,7 +66,6 @@ use crate::{
 };
 
 use arrow::array::{ArrayRef, BooleanBufferBuilder};
-use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow::util::bit_util;
@@ -102,6 +101,12 @@ pub(crate) const HASH_JOIN_SEED: SeededRandomState =
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
 
+// A residual may reject the first hit. Left existence joins must also
+// visit each individual build row, including duplicates.
+pub(super) fn probe_only_existence(join: JoinType, has_filter: bool) -> bool {
+    !has_filter && matches!(join, JoinType::RightSemi | JoinType::RightAnti)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn try_create_array_map(
     bounds: &Option<PartitionBounds>,
@@ -109,9 +114,11 @@ fn try_create_array_map(
     batches: &[RecordBatch],
     on_left: &[PhysicalExprRef],
     reservation: &mut MemoryReservation,
+    build_memory: &crate::metrics::Gauge,
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
+    existence_only: bool,
 ) -> Result<Option<(ArrayMap, RecordBatch, Vec<ArrayRef>)>> {
     if on_left.len() != 1 {
         return Ok(None);
@@ -177,10 +184,12 @@ fn try_create_array_map(
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
     reservation.try_grow(mem_size)?;
 
-    let batch = concat_batches(schema, batches)?;
+    let batch = concat_join_batches::<{ i32::MAX as usize }>(
+        schema, batches.iter(), Some(on_left), reservation, build_memory,
+    )?;
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
-    let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
+    let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val, existence_only)?;
 
     Ok(Some((array_map, batch, left_values)))
 }
@@ -306,6 +315,12 @@ impl HashJoinExecBuilder {
 
     /// Set join type.
     pub fn with_type(mut self, join_type: JoinType) -> Self {
+        // A cached existence-only build does not retain duplicate chains.
+        if probe_only_existence(self.exec.join_type, self.exec.filter.is_some())
+            != probe_only_existence(join_type, self.exec.filter.is_some())
+        {
+            self.exec.left_fut = Default::default();
+        }
         self.exec.join_type = join_type;
         self.preserve_properties = false;
         self
@@ -325,6 +340,11 @@ impl HashJoinExecBuilder {
 
     /// Set optional filter.
     pub fn with_filter(mut self, filter: Option<JoinFilter>) -> Self {
+        if probe_only_existence(self.exec.join_type, self.exec.filter.is_some())
+            != probe_only_existence(self.exec.join_type, filter.is_some())
+        {
+            self.exec.left_fut = Default::default();
+        }
         self.exec.filter = filter;
         self
     }
@@ -802,6 +822,31 @@ impl EmbeddedProjection for HashJoinExec {
 }
 
 impl HashJoinExec {
+    /// Estimate the whole join from already computed input statistics.
+    /// Bottom-up optimizers need not re-walk each left-deep prefix.
+    pub fn statistics_from_inputs(&self, left: Statistics, right: Statistics) -> Result<Statistics> {
+        // TODO stats: it is not possible in general to know the output size of joins
+        // There are some special cases though, for example:
+        // - `A LEFT JOIN B ON A.col=B.col` with `COUNT_DISTINCT(B.col)=COUNT(B.col)`
+        let mut stats = estimate_join_statistics(
+            left,
+            right,
+            &self.on,
+            &self.join_type,
+            &self.join_schema,
+        )?;
+        if let Some(rows) = self.estimated_rows {
+            stats.num_rows = datafusion_common::stats::Precision::Inexact(rows);
+            for col in &mut stats.column_statistics {
+                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
+            }
+        }
+        // Project statistics if there is a projection
+        let stats = stats.project(self.projection.as_ref());
+        // Apply fetch limit to statistics
+        stats.with_fetch(self.fetch, 0, 1)
+    }
+
     /// Advisory whole-output cardinality, invariant under input swaps.
     pub fn with_estimated_rows(mut self, rows: Option<usize>) -> Self {
         self.estimated_rows = rows;
@@ -1306,6 +1351,7 @@ impl ExecutionPlan for HashJoinExec {
         let array_map_created_count = MetricBuilder::new(&self.metrics)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, partition);
 
+        let existence_only = probe_only_existence(self.join_type, self.filter.is_some());
         let left_fut = match self.mode {
             PartitionMode::CollectLeft => self.left_fut.try_once(|| {
                 let left_stream = self.left.execute(0, Arc::clone(&context))?;
@@ -1324,6 +1370,7 @@ impl ExecutionPlan for HashJoinExec {
                     enable_dynamic_filter_pushdown,
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
+                    existence_only,
                     array_map_created_count,
                 ))
             })?,
@@ -1345,6 +1392,7 @@ impl ExecutionPlan for HashJoinExec {
                     enable_dynamic_filter_pushdown,
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
+                    existence_only,
                     array_map_created_count,
                 ))
             }
@@ -1435,26 +1483,10 @@ impl ExecutionPlan for HashJoinExec {
         if partition.is_some() {
             return Ok(Statistics::new_unknown(&self.schema()));
         }
-        // TODO stats: it is not possible in general to know the output size of joins
-        // There are some special cases though, for example:
-        // - `A LEFT JOIN B ON A.col=B.col` with `COUNT_DISTINCT(B.col)=COUNT(B.col)`
-        let mut stats = estimate_join_statistics(
+        self.statistics_from_inputs(
             self.left.partition_statistics(None)?,
             self.right.partition_statistics(None)?,
-            &self.on,
-            &self.join_type,
-            &self.join_schema,
-        )?;
-        if let Some(rows) = self.estimated_rows {
-            stats.num_rows = datafusion_common::stats::Precision::Inexact(rows);
-            for col in &mut stats.column_statistics {
-                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
-            }
-        }
-        // Project statistics if there is a projection
-        let stats = stats.project(self.projection.as_ref());
-        // Apply fetch limit to statistics
-        stats.with_fetch(self.fetch, 0, 1)
+        )
     }
 
     /// Tries to push `projection` down through `hash_join`. If possible, performs the
@@ -1861,6 +1893,7 @@ async fn collect_left_input(
     should_compute_dynamic_filters: bool,
     config: Arc<ConfigOptions>,
     null_equality: NullEquality,
+    existence_only: bool,
     array_map_created_count: Count,
 ) -> Result<JoinLeftData> {
     let schema = left_stream.schema();
@@ -1929,9 +1962,11 @@ async fn collect_left_input(
             &batches,
             &on_left,
             &mut reservation,
+            &metrics.build_mem_used,
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
+            existence_only,
         )? {
             array_map_created_count.add(1);
             metrics.build_mem_used.add(array_map.size());
@@ -1983,7 +2018,9 @@ async fn collect_left_input(
             }
 
             // Merge all batches into a single batch, so we can directly index into the arrays
-            let batch = concat_batches(&schema, batches_iter.clone())?;
+            let batch = concat_join_batches::<{ i32::MAX as usize }>(
+                &schema, batches_iter.clone(), Some(&on_left), &mut reservation, &metrics.build_mem_used,
+            )?;
 
             let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
 
@@ -4306,6 +4343,7 @@ mod tests {
             &hashes_buffer,
             8192,
             (0, None),
+            false,
             &mut probe_indices_buffer,
             &mut build_indices_buffer,
         )?;
@@ -4367,6 +4405,7 @@ mod tests {
             &hashes_buffer,
             8192,
             (0, None),
+            false,
             &mut probe_indices_buffer,
             &mut build_indices_buffer,
         )?;

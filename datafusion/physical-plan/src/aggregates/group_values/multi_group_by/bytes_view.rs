@@ -103,9 +103,7 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
         self.do_equal_to_inner::<true, true>(lhs_row, array, rhs_row)
     }
 
-    fn append_val_inner(&mut self, array: &ArrayRef, row: usize) {
-        let arr = array.as_byte_view::<B>();
-
+    fn append_val_inner(&mut self, arr: &GenericByteViewArray<B>, row: usize) {
         // Null row case, set and return
         if arr.is_null(row) {
             self.nulls.append(true);
@@ -160,7 +158,7 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
         match all_null_or_non_null {
             Nulls::Some => {
                 for &row in rows {
-                    self.append_val_inner(array, row);
+                    self.append_val_inner(arr, row);
                 }
             }
 
@@ -501,7 +499,7 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
     }
 
     fn append_val(&mut self, array: &ArrayRef, row: usize) -> Result<()> {
-        self.append_val_inner(array, row);
+        self.append_val_inner(array.as_byte_view::<B>(), row);
         Ok(())
     }
 

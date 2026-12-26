@@ -138,6 +138,13 @@ fn can_combine(final_agg: GroupExprsRef, partial_agg: GroupExprsRef) -> bool {
     let (final_group_by, final_aggr_expr, final_filter_expr) = final_agg;
     let (input_group_by, input_aggr_expr, input_filter_expr) = partial_agg;
 
+    // Combining keeps only the partial grouping. A final stage that generates
+    // its own __grouping_id would lose that column even with identical masks.
+    // A normal as_final() consumes the partial ID as an ordinary key.
+    if final_group_by.has_grouping_set() {
+        return false;
+    }
+
     // new_single([]) uses one empty mask, whereas as_final() uses no masks.
     // Only these plain no-key representations are equivalent: real grouping
     // sets and multiple/nonempty masks must retain their exact comparison.

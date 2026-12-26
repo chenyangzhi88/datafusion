@@ -53,7 +53,7 @@ use datafusion_physical_expr::expressions::Column;
 use futures::{Stream, StreamExt};
 use log::trace;
 
-/// Checked construction capacity for a typed leaf array. Variable bytes are
+/// Checked admission estimate for a typed leaf array. Variable bytes are
 /// the actual already-borrowed payload sum, not a displayed SQL width. Builder
 /// doubling/alignment and immutable owner/header construction are admitted
 /// while the original scalar/input allocation is still live.
@@ -133,9 +133,9 @@ fn allocation_view_bound(data_type: &DataType) -> Result<usize> {
     Ok(views)
 }
 
-/// Pre-admit the existing retention service's temporary typed views and the
-/// maximum new output allocation owners. Input payload is not charged here.
-/// Callers add their actual construction bytes before creating output arrays.
+/// Estimate temporary typed views and new output allocation owners for admission.
+/// Callers add construction bytes before creating arrays. Variable buffer counts
+/// and actual Arrow capacities are reconciled before transferring ownership.
 pub fn array_retention_bound<'a>(
     output_type: &DataType,
     shared_input_types: impl IntoIterator<Item = &'a DataType>,
@@ -153,28 +153,42 @@ pub fn array_retention_bound<'a>(
         .ok_or_else(allocation_overflow)
 }
 
-/// Transfer pre-admitted *new* physical buffers to their last immutable owner.
+/// Transfer new physical buffers to their last immutable owner.
 /// Shared input buffers preserve their existing owner without another charge.
-/// This function never grows a reservation after array construction: exceeding
-/// a proven bound is an internal construction invariant failure, not admission.
 pub fn retain_array_allocations(
     arrays: Vec<ArrayRef>,
     reservation: MemoryReservation,
     shared_inputs: &[ArrayRef],
 ) -> Result<Vec<ArrayRef>> {
-    // ArrayData headers, the bounded pointer sets/maps and reconstructed array
-    // containers are temporary construction scratch, not downstream payload.
-    // Split their proven bound before the first to_data/map allocation.
-    let views = arrays
-        .iter()
-        .chain(shared_inputs)
-        .try_fold(0usize, |sum, array| {
-            sum.checked_add(allocation_view_bound(array.data_type())?)
-                .ok_or_else(allocation_overflow)
+    retain_constructed_arrays(
+        arrays,
+        reservation,
+        shared_inputs.iter().map(|a| a.as_ref()),
+    )
+}
+
+/// Finish kernels whose output capacity depends on Arrow's allocation choices.
+/// Keep the original consumer and admit any shortfall before transferring owners.
+pub fn retain_constructed_arrays<'a>(
+    arrays: Vec<ArrayRef>,
+    reservation: MemoryReservation,
+    shared_inputs: impl Iterator<Item = &'a dyn Array> + Clone,
+) -> Result<Vec<ArrayRef>> {
+    // Store only output pointers. Visit borrowed inputs one at a time even
+    // for thousands of independently retained Lists.
+    let outputs = arrays.iter().try_fold(0usize, |sum, array| {
+        sum.checked_add(allocation_view_bound(array.data_type())?)
+            .ok_or_else(allocation_overflow)
+    })?;
+    let inputs = shared_inputs
+        .clone()
+        .try_fold(0usize, |max, input| -> Result<usize> {
+            Ok(max.max(allocation_view_bound(input.data_type())?))
         })?;
-    let scratch_bytes = views.checked_mul(128).ok_or_else(allocation_overflow)?;
+    let scratch_bytes = outputs.checked_add(inputs)
+        .and_then(|views| views.checked_mul(128)).ok_or_else(allocation_overflow)?;
     if scratch_bytes > reservation.size() {
-        return internal_err!("Arrow owner scratch exceeded pre-admitted capacity");
+        reservation.try_resize(scratch_bytes)?;
     }
     let _scratch = reservation.split(scratch_bytes);
     fn visit(data: &arrow::array::ArrayData, visitor: &mut impl FnMut(&arrow::buffer::Buffer)) {
@@ -188,18 +202,12 @@ pub fn retain_array_allocations(
             visit(child, visitor);
         }
     }
-    let mut shared = HashSet::new();
-    for input in shared_inputs {
-        visit(&input.to_data(), &mut |buffer| {
-            shared.insert(buffer.data_ptr().as_ptr() as usize);
-        });
-    }
     let mut charges = HashMap::<usize, (usize, usize)>::new();
     let mut overflow = false;
     for array in &arrays {
         visit(&array.to_data(), &mut |buffer| {
             let pointer = buffer.data_ptr().as_ptr() as usize;
-            if shared.contains(&pointer) || (buffer.is_empty() && buffer.capacity() == 0) {
+            if buffer.is_empty() && buffer.capacity() == 0 {
                 return;
             }
             let entry = charges.entry(pointer).or_default();
@@ -213,6 +221,24 @@ pub fn retain_array_allocations(
     if overflow {
         return Err(allocation_overflow());
     }
+    // ByteView concat may preserve arbitrarily many separate data blocks.
+    let _extra = if charges.len() > outputs {
+        let extra = (charges.len() - outputs).checked_mul(128).ok_or_else(allocation_overflow)?;
+        if reservation.size() < extra {
+            reservation.try_resize(extra)?;
+        }
+        Some(reservation.split(extra))
+    } else {
+        None
+    };
+    for input in shared_inputs {
+        if charges.is_empty() {
+            break;
+        }
+        visit(&input.to_data(), &mut |buffer| {
+            charges.remove(&(buffer.data_ptr().as_ptr() as usize));
+        });
+    }
     let total = charges.values().try_fold(0usize, |sum, (bytes, views)| {
         views
             .checked_mul(ALLOCATION_OWNER_BYTES)
@@ -220,12 +246,7 @@ pub fn retain_array_allocations(
             .and_then(|n| sum.checked_add(n))
             .ok_or_else(allocation_overflow)
     })?;
-    if total > reservation.size() {
-        return internal_err!(
-            "Arrow construction exceeded its pre-admitted capacity: {total} > {}",
-            reservation.size()
-        );
-    }
+    reservation.try_resize(total)?;
     let owners = charges
         .into_iter()
         .map(|(pointer, (bytes, views))| {

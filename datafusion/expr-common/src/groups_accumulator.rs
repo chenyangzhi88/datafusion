@@ -109,6 +109,14 @@ impl EmitTo {
 /// [`Accumulator`]: crate::accumulator::Accumulator
 /// [Aggregating Millions of Groups Fast blog]: https://arrow.apache.org/blog/2023/08/05/datafusion_fast_grouping/
 pub trait GroupsAccumulator: Send {
+    /// Read-only preflight for one unfiltered argument in original row order.
+    /// True guarantees the same transitions (including NULLs) as singleton
+    /// updates, without value errors or diagnostics. Resource failures still
+    /// abort execution. No accumulator is updated until all accept.
+    fn supports_ordered_batch(&self, _input: &ArrayRef) -> bool {
+        false
+    }
+
     /// Updates the accumulator's state from its arguments, encoded as
     /// a vector of [`ArrayRef`]s.
     ///

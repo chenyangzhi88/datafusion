@@ -23,6 +23,54 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use futures::TryStreamExt;
 
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_sort_write_retains_the_run_until_the_worker_stops() -> Result<()> {
+    use crate::test::memory_pool::{WAIT, paused, sparse_batch};
+    let (pool, pause) = paused(1 << 20, 2);
+    let batch = sparse_batch()?;
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool.clone()).build_arc()?;
+    let expr = PhysicalSortExpr::new(Arc::new(Column::new("v", 0)), SortOptions::default());
+    let mut sorter = ExternalSorter::new(
+        0, batch.schema(), LexOrdering::new([expr]).unwrap(), 8, 0, 0,
+        SpillCompression::Uncompressed, &ExecutionPlanMetricsSet::new(), runtime.clone(),
+    )?;
+    let file = sorter.spill_manager.create_in_progress_file("cancel sort")?;
+    let path = file.file().unwrap().path().to_owned();
+    sorter.in_progress_spill_file = Some((file, 0));
+    let input = Box::pin(EmptyRecordBatchStream::new(batch.schema()));
+    // The unadmitted third batch shares the first batch's buffers. The
+    // second batch owns independent buffers that must already be released.
+    let retained = get_record_batch_memory_size(&batch);
+    let mut seen = datafusion_common::HashSet::new();
+    let mut batches = Vec::new();
+    for part in [batch.slice(0, 1), sparse_batch()?] {
+        let sliced = part.sort_output_size()?;
+        sorter.reservation.try_grow(get_reserved_bytes_for_record_batch_size(
+            get_record_batch_memory_size_with_seen(&part, &mut seen), sliced,
+        ))?;
+        batches.push((part, sliced));
+    }
+    let sliced = batch.sort_output_size()?;
+    batches.push((batch, sliced));
+    let metrics = sorter.spill_manager.metrics.clone();
+    let mut write = Box::pin(sorter.consume_and_spill_append(&mut batches, &mut seen, input));
+    assert!(futures::poll!(&mut write).is_pending());
+    let release = pause.blocked().await;
+    assert_eq!(metrics.spilled_rows.value(), 2);
+    drop(write);
+    drop(sorter);
+    assert!(path.exists());
+    assert_eq!(pool.reserved(), retained);
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, async {
+        while pool.reserved() != 0 || path.exists() || runtime.disk_manager.used_disk_space() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("cancelled spill retained data or its file");
+    assert_eq!(metrics.spilled_rows.value(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn adjacent_small_batches_bound_sort_fan_in_and_spill() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -35,13 +83,8 @@ async fn adjacent_small_batches_bound_sort_fan_in_and_spill() -> Result<()> {
     ])
     .unwrap();
     for spill in [false, true] {
-        let runtime = if spill {
-            RuntimeEnvBuilder::new()
-                .with_memory_limit(2 << 20, 1.0)
-                .build_arc()?
-        } else {
-            RuntimeEnvBuilder::new().build_arc()?
-        };
+        let pool = crate::test::memory_pool::bounded(if spill { 2 << 20 } else { 64 << 20 });
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool.clone()).build_arc()?;
         let metrics = ExecutionPlanMetricsSet::new();
         let mut sorter = ExternalSorter::new(
             0,
@@ -96,6 +139,24 @@ async fn adjacent_small_batches_bound_sort_fan_in_and_spill() -> Result<()> {
             actual.extend(array(0).iter().zip(array(1).values().iter().copied()));
         }
         assert_eq!(actual, expected);
+        drop(stream);
+        drop(sorter);
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_ordered_run_reuses_arrays_but_permutations_still_gather() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let order = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("v", 0)))]).unwrap();
+    for (data, ordered) in [(vec![1, 2, 3], true), (vec![3, 1, 2], false)] {
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(data))])?;
+        let batches = sort_batch_chunked(&batch, &order, 3)?;
+        assert_eq!(batches.len(), 1);
+        let out = batches[0].column(0);
+        assert_eq!(Arc::ptr_eq(batch.column(0), out), ordered);
+        assert_eq!(out.as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![1, 2, 3]));
     }
     Ok(())
 }

@@ -143,6 +143,7 @@ pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
 
     /// number of rows produced
     produced: usize,
+    skip: usize,
 
     /// This vector contains the indices of the partitions that have not started emitting yet.
     uninitiated_partitions: Vec<usize>,
@@ -177,9 +178,15 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             batch_size,
             fetch,
             produced: 0,
+            skip: 0,
             uninitiated_partitions: (0..stream_count).collect(),
             enable_round_robin_tie_breaker,
         }
+    }
+
+    pub(super) fn with_skip(mut self, skip: usize) -> Self {
+        self.skip = skip;
+        self
     }
 
     pub(crate) fn with_merge_pass_counter(mut self, counter: Option<Count>) -> Self {
@@ -269,6 +276,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
         let elapsed_compute = self.metrics.elapsed_compute().clone();
         let _timer = elapsed_compute.timer();
 
+        let mut skip_budget = self.batch_size;
         loop {
             // Adjust the loser tree if necessary, returning control if needed
             if !self.loser_tree_adjusted {
@@ -281,9 +289,29 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             }
 
             let stream_idx = self.loser_tree[0];
-            if self.advance_cursors(stream_idx) {
+            let rows = if self.skip == 0 && self.in_progress.is_empty() {
+                self.winning_run(stream_idx)
+            } else {
+                1
+            };
+            if self.advance_cursors(stream_idx, rows) {
                 self.loser_tree_adjusted = false;
-                self.in_progress.push_row(stream_idx);
+                if self.skip != 0 {
+                    self.in_progress.skip_row(stream_idx);
+                    self.skip -= 1;
+                    // Keep deep offsets cooperative even with fully buffered inputs.
+                    skip_budget -= 1;
+                    if self.skip != 0 && skip_budget == 0 {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    continue;
+                }
+                if rows == 1 {
+                    self.in_progress.push_row(stream_idx);
+                } else {
+                    self.in_progress.push_rows(stream_idx, rows);
+                }
 
                 // stop sorting if fetch has been reached
                 if self.fetch_reached() {
@@ -327,13 +355,37 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             .unwrap_or(false)
     }
 
+    // Each opponent on the winner's path is the minimum in its sibling
+    // subtree. A strictly smaller last row wins every intervening replay.
+    // Probe once per output batch, keeping ties on the original path.
+    fn winning_run(&self, winner: usize) -> usize {
+        let Some(cursor) = &self.cursors[winner] else { return 1 };
+        let mut rows = self.batch_size.min(cursor.remaining());
+        if let Some(fetch) = self.fetch {
+            rows = rows.min(fetch.saturating_sub(self.produced));
+        }
+        if rows < 2 || self.round_robin_tie_breaker_mode {
+            return 1;
+        }
+        let mut node = self.lt_leaf_node_index(winner);
+        while node != 0 {
+            if let Some(other) = &self.cursors[self.loser_tree[node]]
+                && !cursor.strictly_before(rows, other)
+            {
+                return 1;
+            }
+            node = self.lt_parent_node_index(node);
+        }
+        rows
+    }
+
     /// Advances the actual cursor. If it reaches its end, update the
     /// previous cursor with it.
     ///
     /// If the given partition is not exhausted, the function returns `true`.
-    fn advance_cursors(&mut self, stream_idx: usize) -> bool {
+    fn advance_cursors(&mut self, stream_idx: usize, rows: usize) -> bool {
         if let Some(cursor) = &mut self.cursors[stream_idx] {
-            let _ = cursor.advance();
+            cursor.advance_by(rows);
             if cursor.is_finished() {
                 // Take the current cursor, leaving `None` in its place
                 self.prev_cursors[stream_idx] = self.cursors[stream_idx].take();
@@ -498,12 +550,13 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             if self.enable_round_robin_tie_breaker && cmp_node == 1 {
                 match (&self.cursors[winner], &self.cursors[challenger]) {
                     (Some(ac), Some(bc)) => {
-                        if ac == bc {
+                        let order = ac.order_for_tie(bc);
+                        if order.is_eq() {
                             self.handle_tie(cmp_node, &mut winner, challenger);
                         } else {
                             // Ends of tie breaker
                             self.round_robin_tie_breaker_mode = false;
-                            if ac > bc {
+                            if order.is_gt() {
                                 self.update_winner(cmp_node, &mut winner, challenger);
                             }
                         }

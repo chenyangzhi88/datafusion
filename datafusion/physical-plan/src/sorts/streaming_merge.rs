@@ -43,7 +43,7 @@ macro_rules! primitive_merge_helper {
 }
 
 macro_rules! merge_helper {
-    ($t:ty, $sort:ident, $streams:ident, $schema:ident, $tracking_metrics:ident, $batch_size:ident, $fetch:ident, $reservation:ident, $enable_round_robin_tie_breaker:ident, $merge_pass_counter:ident, $execution_guard:ident) => {{
+    ($t:ty, $sort:ident, $streams:ident, $schema:ident, $tracking_metrics:ident, $batch_size:ident, $fetch:ident, $skip:ident, $reservation:ident, $enable_round_robin_tie_breaker:ident, $merge_pass_counter:ident, $execution_guard:ident) => {{
         let streams = FieldCursorStream::<$t>::new($sort, $streams, $reservation.new_empty());
         return Ok(super::observation::retain_guard(
             Box::pin(
@@ -56,6 +56,7 @@ macro_rules! merge_helper {
                     $reservation,
                     $enable_round_robin_tie_breaker,
                 )
+                .with_skip($skip)
                 .with_merge_pass_counter($merge_pass_counter),
             ),
             $execution_guard,
@@ -185,6 +186,10 @@ impl<'a> StreamingMergeBuilder<'a> {
     }
 
     pub fn build(self) -> Result<SendableRecordBatchStream> {
+        self.build_with_skip(0)
+    }
+
+    pub(super) fn build_with_skip(self, skip: usize) -> Result<SendableRecordBatchStream> {
         let Self {
             merge_pass_counter,
             streams,
@@ -206,6 +211,7 @@ impl<'a> StreamingMergeBuilder<'a> {
         };
 
         if !sorted_spill_files.is_empty() {
+            assert_or_internal_err!(skip == 0, "OFFSET belongs to the final merge");
             // Unwrapping mandatory fields
             let schema = schema.expect("Schema cannot be empty for streaming merge");
             let metrics = metrics.expect("Metrics cannot be empty for streaming merge");
@@ -248,12 +254,12 @@ impl<'a> StreamingMergeBuilder<'a> {
             let sort = expressions[0].clone();
             let data_type = sort.expr.data_type(schema.as_ref())?;
             downcast_primitive! {
-                data_type => (primitive_merge_helper, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard),
-                DataType::Utf8 => merge_helper!(StringArray, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
-                DataType::Utf8View => merge_helper!(StringViewArray, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
-                DataType::LargeUtf8 => merge_helper!(LargeStringArray, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
-                DataType::Binary => merge_helper!(BinaryArray, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
-                DataType::LargeBinary => merge_helper!(LargeBinaryArray, sort, streams, schema, metrics, batch_size, fetch, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
+                data_type => (primitive_merge_helper, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard),
+                DataType::Utf8 => merge_helper!(StringArray, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
+                DataType::Utf8View => merge_helper!(StringViewArray, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
+                DataType::LargeUtf8 => merge_helper!(LargeStringArray, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
+                DataType::Binary => merge_helper!(BinaryArray, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
+                DataType::LargeBinary => merge_helper!(LargeBinaryArray, sort, streams, schema, metrics, batch_size, fetch, skip, reservation, enable_round_robin_tie_breaker, merge_pass_counter, execution_guard)
                 _ => {}
             }
         }
@@ -275,6 +281,7 @@ impl<'a> StreamingMergeBuilder<'a> {
                     reservation,
                     enable_round_robin_tie_breaker,
                 )
+                .with_skip(skip)
                 .with_merge_pass_counter(merge_pass_counter),
             ),
             execution_guard,

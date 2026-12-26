@@ -335,26 +335,16 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
 fn extract_or_clauses_for_join<'a>(
     filters: &'a [Expr],
     schema: &'a DFSchema,
+    columns: &'a mut Option<HashSet<Column>>,
 ) -> impl Iterator<Item = Expr> + 'a {
-    let schema_columns = schema_columns(schema);
-
-    // new formed OR clauses and their column references
+    // Share the side's column set with classification and the other OR
+    // sources. A list without a top-level OR never needs to build it.
     filters.iter().filter_map(move |expr| {
-        if let Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Or,
-            right,
-        }) = expr
-        {
-            let left_expr = extract_or_clause(left.as_ref(), &schema_columns);
-            let right_expr = extract_or_clause(right.as_ref(), &schema_columns);
-
-            // If nothing can be extracted from any sub clauses, do nothing for this OR clause.
-            if let (Some(left_expr), Some(right_expr)) = (left_expr, right_expr) {
-                return Some(or(left_expr, right_expr));
-            }
+        if matches!(expr, Expr::BinaryExpr(BinaryExpr { op: Operator::Or, .. })) {
+            extract_or_clause(expr, columns.get_or_insert_with(|| schema_columns(schema)))
+        } else {
+            None
         }
-        None
     })
 }
 
@@ -370,52 +360,21 @@ fn extract_or_clauses_for_join<'a>(
 ///
 /// For other clause, apply the rule above to extract clause.
 fn extract_or_clause(expr: &Expr, schema_columns: &HashSet<Column>) -> Option<Expr> {
-    let mut predicate = None;
-
     match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left: l_expr,
-            op: Operator::Or,
-            right: r_expr,
-        }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
-
-            if let (Some(l_expr), Some(r_expr)) = (l_expr, r_expr) {
-                predicate = Some(or(l_expr, r_expr));
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => Some(or(
+            extract_or_clause(left, schema_columns)?,
+            extract_or_clause(right, schema_columns)?,
+        )),
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {
+            let left = extract_or_clause(left, schema_columns);
+            let right = extract_or_clause(right, schema_columns);
+            match (left, right) {
+                (Some(l), Some(r)) => Some(and(l, r)),
+                (l, r) => l.or(r),
             }
         }
-        Expr::BinaryExpr(BinaryExpr {
-            left: l_expr,
-            op: Operator::And,
-            right: r_expr,
-        }) => {
-            let l_expr = extract_or_clause(l_expr, schema_columns);
-            let r_expr = extract_or_clause(r_expr, schema_columns);
-
-            match (l_expr, r_expr) {
-                (Some(l_expr), Some(r_expr)) => {
-                    predicate = Some(and(l_expr, r_expr));
-                }
-                (Some(l_expr), None) => {
-                    predicate = Some(l_expr);
-                }
-                (None, Some(r_expr)) => {
-                    predicate = Some(r_expr);
-                }
-                (None, None) => {
-                    predicate = None;
-                }
-            }
-        }
-        _ => {
-            if has_all_column_refs(expr, schema_columns) {
-                predicate = Some(expr.clone());
-            }
-        }
+        _ => has_all_column_refs(expr, schema_columns).then(|| expr.clone()),
     }
-
-    predicate
 }
 
 /// push down join/cross-join
@@ -481,12 +440,28 @@ fn push_down_all_join(
     // Extract from OR clause, generate new predicates for both side of join if possible.
     // We only track the unpushable predicates above.
     if left_preserved {
-        left_push.extend(extract_or_clauses_for_join(&keep_predicates, left_schema));
-        left_push.extend(extract_or_clauses_for_join(&join_conditions, left_schema));
+        left_push.extend(extract_or_clauses_for_join(
+            &keep_predicates,
+            left_schema,
+            &mut checker.left_columns,
+        ));
+        left_push.extend(extract_or_clauses_for_join(
+            &join_conditions,
+            left_schema,
+            &mut checker.left_columns,
+        ));
     }
     if right_preserved {
-        right_push.extend(extract_or_clauses_for_join(&keep_predicates, right_schema));
-        right_push.extend(extract_or_clauses_for_join(&join_conditions, right_schema));
+        right_push.extend(extract_or_clauses_for_join(
+            &keep_predicates,
+            right_schema,
+            &mut checker.right_columns,
+        ));
+        right_push.extend(extract_or_clauses_for_join(
+            &join_conditions,
+            right_schema,
+            &mut checker.right_columns,
+        ));
     }
 
     // For predicates from join filter, we should check with if a join side is preserved
@@ -495,12 +470,14 @@ fn push_down_all_join(
         left_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             left_schema,
+            &mut checker.left_columns,
         ));
     }
     if on_right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             right_schema,
+            &mut checker.right_columns,
         ));
     }
 
@@ -525,23 +502,15 @@ fn push_down_all_join(
     Ok(Transformed::yes(plan))
 }
 
-fn push_down_join(join: Join, parent_predicate: Option<&Expr>) -> Result<Transformed<LogicalPlan>> {
-    // Split the parent predicate into individual conjunctive parts.
-    let predicates =
-        parent_predicate.map_or_else(Vec::new, |pred| split_conjunction_owned(pred.clone()));
-
-    // Extract conjunctions from the JOIN's ON filter, if present.
-    let on_filters = join
-        .filter
-        .as_ref()
-        .map_or_else(Vec::new, |filter| split_conjunction_owned(filter.clone()));
+fn push_down_join(mut join: Join, parent_predicate: Option<Expr>) -> Result<Transformed<LogicalPlan>> {
+    if parent_predicate.is_none() && join.filter.is_none() {
+        return Ok(Transformed::no(LogicalPlan::Join(join)));
+    }
+    let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
+    let on_filters = join.filter.take().map_or_else(Vec::new, split_conjunction_owned);
 
     // Are there any new join predicates that can be inferred from the filter expressions?
     let inferred_join_predicates = infer_join_predicates(&join, &predicates, &on_filters)?;
-
-    if on_filters.is_empty() && predicates.is_empty() && inferred_join_predicates.is_empty() {
-        return Ok(Transformed::no(LogicalPlan::Join(join)));
-    }
 
     push_down_all_join(predicates, inferred_join_predicates, join, on_filters)
 }
@@ -571,6 +540,9 @@ fn infer_join_predicates(
         })
         .collect::<Vec<_>>();
 
+    if join_col_keys.is_empty() {
+        return Ok(vec![]);
+    }
     let join_type = join.join_type;
 
     let mut inferred_predicates = InferredPredicates::new(join_type);
@@ -751,22 +723,24 @@ impl OptimizerRule for PushDownFilter {
             return push_down_join(join, None);
         };
 
-        let plan_schema = Arc::clone(plan.schema());
-
         let LogicalPlan::Filter(mut filter) = plan else {
             return Ok(Transformed::no(plan));
         };
 
-        let predicate = split_conjunction_owned(filter.predicate.clone());
-        let old_predicate_len = predicate.len();
-        let new_predicates = simplify_predicates(predicate)?;
-        if old_predicate_len != new_predicates.len() {
-            let Some(new_predicate) = conjunction(new_predicates) else {
-                // new_predicates is empty - remove the filter entirely
-                // Return the child plan without the filter
-                return Ok(Transformed::yes(Arc::unwrap_or_clone(filter.input)));
-            };
-            filter.predicate = new_predicate;
+        // A single conjunct is returned unchanged by simplify_predicates.
+        // Keep aliases on the original expression when nothing was simplified.
+        if matches!(filter.predicate, Expr::Alias(_) | Expr::BinaryExpr(BinaryExpr { op: Operator::And, .. })) {
+            let predicate = split_conjunction_owned(filter.predicate.clone());
+            let old_predicate_len = predicate.len();
+            let new_predicates = simplify_predicates(predicate)?;
+            if old_predicate_len != new_predicates.len() {
+                let Some(new_predicate) = conjunction(new_predicates) else {
+                    // new_predicates is empty - remove the filter entirely
+                    // Return the child plan without the filter
+                    return Ok(Transformed::yes(Arc::unwrap_or_clone(filter.input)));
+                };
+                filter.predicate = new_predicate;
+            }
         }
 
         // If the child has a fetch (limit) or skip (offset), pushing a filter
@@ -942,7 +916,7 @@ impl OptimizerRule for PushDownFilter {
                 }
                 Ok(Transformed::yes(LogicalPlan::Union(Union {
                     inputs,
-                    schema: Arc::clone(&plan_schema),
+                    schema: Arc::clone(&union.schema),
                 })))
             }
             LogicalPlan::Aggregate(agg) => {
@@ -1096,7 +1070,7 @@ impl OptimizerRule for PushDownFilter {
                         }
                     })
             }
-            LogicalPlan::Join(join) => push_down_join(join, Some(&filter.predicate)),
+            LogicalPlan::Join(join) => push_down_join(join, Some(filter.predicate)),
             LogicalPlan::TableScan(scan) => {
                 let filter_predicates = split_conjunction(&filter.predicate);
 

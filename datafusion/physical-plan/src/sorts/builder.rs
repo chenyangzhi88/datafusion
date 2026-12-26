@@ -100,12 +100,24 @@ impl BatchBuilder {
         Ok(())
     }
 
+    /// Advance without retaining an index or materializing any columns.
+    pub(super) fn skip_row(&mut self, stream_idx: usize) {
+        self.cursors[stream_idx].row_idx += 1;
+    }
+
     /// Append the next row from `stream_idx`
     pub fn push_row(&mut self, stream_idx: usize) {
         let cursor = &mut self.cursors[stream_idx];
         let row_idx = cursor.row_idx;
         cursor.row_idx += 1;
         self.indices.push((cursor.batch_idx, row_idx));
+    }
+
+    pub(super) fn push_rows(&mut self, stream_idx: usize, rows: usize) {
+        let cursor = &mut self.cursors[stream_idx];
+        let start = cursor.row_idx;
+        cursor.row_idx += rows;
+        self.indices.extend((start..cursor.row_idx).map(|row| (cursor.batch_idx, row)));
     }
 
     /// Returns the number of in-progress rows in this [`BatchBuilder`]

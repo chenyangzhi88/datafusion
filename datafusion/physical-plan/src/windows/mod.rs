@@ -18,6 +18,7 @@
 //! Physical expressions for window functions
 
 mod bounded_window_agg_exec;
+mod closed;
 mod utils;
 mod window_agg_exec;
 
@@ -1304,3 +1305,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod batch_tests;

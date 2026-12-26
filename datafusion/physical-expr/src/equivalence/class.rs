@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use super::ProjectionMapping;
-use crate::expressions::Literal;
+use crate::expressions::{Literal, UnKnownColumn};
 use crate::physical_expr::add_offset_to_expr;
 use crate::projection::ProjectionTargets;
 use crate::{PhysicalExpr, PhysicalExprRef, PhysicalSortExpr, PhysicalSortRequirement};
@@ -510,11 +510,17 @@ impl EquivalenceGroup {
     /// expression is replaced with the first (canonical) expression in the
     /// equivalence class it matches with (if any).
     pub fn normalize_expr(&self, expr: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+        if self.map.is_empty() {
+            return expr;
+        }
         expr.transform(|expr| {
             let cls = self.get_equivalence_class(&expr);
             let Some(canonical) = cls.and_then(|cls| cls.canonical_expr()) else {
                 return Ok(Transformed::no(expr));
             };
+            if Arc::ptr_eq(canonical, &expr) {
+                return Ok(Transformed::no(expr));
+            }
             Ok(Transformed::yes(Arc::clone(canonical)))
         })
         .data()
@@ -761,7 +767,21 @@ impl EquivalenceGroup {
         &self,
         expr: &Arc<dyn PhysicalExpr>,
     ) -> Option<&EquivalenceClass> {
-        self.map.get(expr).map(|idx| &self.classes[*idx])
+        // Neither the linear scan nor the hash map may match a placeholder by Arc identity.
+        if expr.as_any().is::<UnKnownColumn>() {
+            return None;
+        }
+        // A one- or two-key join usually maps just the two column pairs.
+        // Equality normally stops at the pointer or concrete type. Hashing
+        // a nested projection instead walks every argument and Field.
+        let index = if self.map.len() <= 4 {
+            self.map.iter().find_map(|(candidate, index)| {
+                (Arc::ptr_eq(candidate, expr) || expr == candidate).then_some(index)
+            })
+        } else {
+            self.map.get(expr)
+        };
+        index.map(|idx| &self.classes[*idx])
     }
 
     /// Combine equivalence groups of the given join children.

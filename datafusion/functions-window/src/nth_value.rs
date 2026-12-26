@@ -23,7 +23,7 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::FieldRef;
 use datafusion_common::arrow::array::ArrayRef;
 use datafusion_common::arrow::datatypes::{DataType, Field};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err};
 use datafusion_doc::window_doc_sections::DOC_SECTION_ANALYTICAL;
 use datafusion_expr::window_state::WindowAggState;
 use datafusion_expr::{
@@ -116,6 +116,21 @@ impl NthValue {
     }
     pub fn nth() -> Self {
         Self::new(NthValueKind::Nth)
+    }
+
+    /// One-based position among rows in the frame, counting from the end
+    /// for negative positions. IGNORE NULLS cannot use this as a row offset.
+    pub fn frame_position(&self, args: &[Arc<dyn PhysicalExpr>]) -> Result<i64> {
+        match self.kind {
+            NthValueKind::First => Ok(1),
+            NthValueKind::Last => Ok(-1),
+            NthValueKind::Nth => get_scalar_value_from_args(args, 1)
+                .ok().flatten()
+                .and_then(|v| get_signed_integer(&v).ok())
+                .ok_or_else(|| exec_datafusion_err!(
+                    "Expected a signed integer literal for the second argument of nth_value"
+                )),
+        }
     }
 
     pub fn kind(&self) -> &NthValueKind {
@@ -277,30 +292,8 @@ impl WindowUDFImpl for NthValue {
             }));
         }
 
-        let n = match get_scalar_value_from_args(
-            partition_evaluator_args.input_exprs(),
-            1,
-        )
-        .map_err(|_e| {
-            exec_datafusion_err!(
-                "Expected a signed integer literal for the second argument of nth_value"
-            )
-        })?
-        .map(|v| get_signed_integer(&v))
-        {
-            Some(Ok(n)) => {
-                if partition_evaluator_args.is_reversed() {
-                    -n
-                } else {
-                    n
-                }
-            }
-            _ => {
-                return exec_err!(
-                    "Expected a signed integer literal for the second argument of nth_value"
-                );
-            }
-        };
+        let n = self.frame_position(partition_evaluator_args.input_exprs())?;
+        let n = if partition_evaluator_args.is_reversed() { -n } else { n };
 
         Ok(Box::new(NthValueEvaluator {
             state,

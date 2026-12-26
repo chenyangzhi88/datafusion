@@ -21,7 +21,6 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::iter::once;
 use std::sync::Arc;
 
 use crate::dml::CopyTo;
@@ -1649,80 +1648,44 @@ pub fn build_join_schema(
     right: &DFSchema,
     join_type: &JoinType,
 ) -> Result<DFSchema> {
-    fn nullify_fields<'a>(
-        fields: impl Iterator<Item = (Option<&'a TableReference>, &'a Arc<Field>)>,
-    ) -> Vec<(Option<TableReference>, Arc<Field>)> {
-        fields
-            .map(|(q, f)| {
-                // TODO: find a good way to do that
-                let field = f.as_ref().clone().with_nullable(true);
-                (q.cloned(), Arc::new(field))
-            })
-            .collect()
-    }
-
-    let right_fields = right.iter();
-    let left_fields = left.iter();
-
-    let qualified_fields: Vec<(Option<TableReference>, Arc<Field>)> = match join_type {
-        JoinType::Inner => {
-            // left then right
-            let left_fields = left_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect::<Vec<_>>();
-            let right_fields = right_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect::<Vec<_>>();
-            left_fields.into_iter().chain(right_fields).collect()
-        }
-        JoinType::Left => {
-            // left then right, right set to nullable in case of not matched scenario
-            let left_fields = left_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect::<Vec<_>>();
-            left_fields
-                .into_iter()
-                .chain(nullify_fields(right_fields))
-                .collect()
-        }
-        JoinType::Right => {
-            // left then right, left set to nullable in case of not matched scenario
-            let right_fields = right_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect::<Vec<_>>();
-            nullify_fields(left_fields)
-                .into_iter()
-                .chain(right_fields)
-                .collect()
-        }
-        JoinType::Full => {
-            // left then right, all set to nullable in case of not matched scenario
-            nullify_fields(left_fields)
-                .into_iter()
-                .chain(nullify_fields(right_fields))
-                .collect()
-        }
-        JoinType::LeftSemi | JoinType::LeftAnti => {
-            // Only use the left side for the schema
-            left_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect()
-        }
-        JoinType::LeftMark => left_fields
-            .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-            .chain(once(mark_field(right)))
-            .collect(),
-        JoinType::RightSemi | JoinType::RightAnti => {
-            // Only use the right side for the schema
-            right_fields
-                .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-                .collect()
-        }
-        JoinType::RightMark => right_fields
-            .map(|(q, f)| (q.cloned(), Arc::clone(f)))
-            .chain(once(mark_field(left)))
-            .collect(),
+    // Assemble the two loans directly into the output list. A null-extended
+    // side still receives fresh logical Fields, including nullable inputs.
+    let fields = |schema: &DFSchema, nullable: bool, output: &mut Vec<(Option<TableReference>, Arc<Field>)>| {
+        output.extend(schema.iter().map(|(q, f)| {
+            let field = if nullable {
+                Arc::new(f.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(f)
+            };
+            (q.cloned(), field)
+        }));
     };
+    let width = match join_type {
+        JoinType::LeftSemi | JoinType::LeftAnti => left.fields().len(),
+        JoinType::RightSemi | JoinType::RightAnti => right.fields().len(),
+        JoinType::LeftMark => left.fields().len() + 1,
+        JoinType::RightMark => right.fields().len() + 1,
+        _ => left.fields().len() + right.fields().len(),
+    };
+    let mut qualified_fields = Vec::with_capacity(width);
+    match join_type {
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+            fields(left, matches!(join_type, JoinType::Right | JoinType::Full), &mut qualified_fields);
+            fields(right, matches!(join_type, JoinType::Left | JoinType::Full), &mut qualified_fields);
+        }
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+            fields(left, false, &mut qualified_fields);
+            if *join_type == JoinType::LeftMark {
+                qualified_fields.push(mark_field(right));
+            }
+        }
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            fields(right, false, &mut qualified_fields);
+            if *join_type == JoinType::RightMark {
+                qualified_fields.push(mark_field(left));
+            }
+        }
+    }
     let func_dependencies = left.functional_dependencies().join(
         right.functional_dependencies(),
         join_type,

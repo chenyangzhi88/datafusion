@@ -184,7 +184,7 @@ impl MultiLevelMergeBuilder {
 
     async fn create_stream(mut self) -> Result<SendableRecordBatchStream> {
         loop {
-            let mut stream = self.merge_sorted_runs_within_mem_limit()?;
+            let stream = self.merge_sorted_runs_within_mem_limit()?;
 
             // TODO - add a threshold for number of files to disk even if empty and reading from disk so
             //        we can avoid the memory reservation
@@ -204,7 +204,7 @@ impl MultiLevelMergeBuilder {
             let Some((spill_file, max_record_batch_memory)) = self
                 .spill_manager
                 .spill_record_batch_stream_and_return_max_batch_memory(
-                    &mut stream,
+                    stream,
                     "MultiLevelMergeBuilder intermediate spill",
                 )
                 .await?

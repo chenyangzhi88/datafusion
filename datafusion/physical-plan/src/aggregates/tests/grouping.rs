@@ -415,3 +415,102 @@ fn zero_rows_shape_and_spill_final_prefix_have_one_mask_and_no_budget_escape() {
         Err(DataFusionError::Internal(_))
     ));
 }
+
+#[test]
+fn repeated_integer_exchange_matches_fresh_modulo_with_nulls_and_empty_batches() -> Result<()> {
+    use crate::hash_utils::create_hashes;
+    use crate::repartition::{BatchPartitioner, REPARTITION_RANDOM_STATE};
+    let (_, sample) = owner(2);
+    for fanout in [3, 4] {
+        let mut exchange = BatchPartitioner::new_hash_partitioner(
+            vec![Arc::new(Column::new("k0", 0)), Arc::new(Column::new("k1", 1))],
+            fanout,
+            Default::default(),
+        );
+        for len in [128, 97, 99, 0, 31] {
+            let keys = (0..len)
+                .map(|i| (len != 99 || i % 3 != 0).then_some(i % 11))
+                .collect::<Vec<Option<u32>>>();
+            let batch = RecordBatch::try_new(sample.schema(), vec![
+                Arc::new(UInt32Array::from(keys)),
+                Arc::new(UInt32Array::from_iter_values(0..len)),
+            ])?;
+            let mut hashes = vec![0; batch.num_rows()];
+            create_hashes(batch.columns(), REPARTITION_RANDOM_STATE.random_state(), &mut hashes)?;
+            let mut expected = vec![Vec::new(); fanout];
+            for (row, hash) in hashes.into_iter().enumerate() {
+                expected[(hash % fanout as u64) as usize].push(row as u32);
+            }
+            let mut actual = vec![Vec::new(); fanout];
+            exchange.partition(batch, |p, output| {
+                let rows = output.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
+                actual[p].extend_from_slice(rows.values());
+                Ok(())
+            })?;
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn composite_groups_merge_repeated_keys_after_spilling() -> Result<()> {
+    use super::super::super::{AggregateExec, AggregateMode};
+    use crate::common::collect;
+    use crate::execution_plan::ExecutionPlan;
+    use crate::test::TestMemoryExec;
+    use arrow::array::{Date32Array, Int64Array, StringArray};
+    use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("day", DataType::Date32, true),
+        Field::new("label", DataType::Utf8, true),
+    ]));
+    let mut batches = vec![RecordBatch::new_empty(schema.clone())];
+    for _ in 0..2 {
+        for block in 0..256 {
+            let days = (0..32).map(|i| (i != 0).then_some(block * 32 + i - 4096));
+            let labels = (0..32).map(|i| (i % 3 != 0).then_some("x"));
+            batches.push(RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Date32Array::from_iter(days)), Arc::new(StringArray::from_iter(labels)),
+            ])?);
+        }
+    }
+    let group = PhysicalGroupBy::new_single(vec![
+        (Arc::new(Column::new("day", 0)), "day".into()),
+        (Arc::new(Column::new("label", 1)), "label".into()),
+    ]);
+    for count in [false, true] {
+        let mut aggs = Vec::new();
+        if count {
+            aggs.push(Arc::new(AggregateExprBuilder::new(count_udaf(), vec![lit(1i8)])
+                .schema(schema.clone()).alias("n").build()?));
+        }
+        let plan = AggregateExec::try_new(
+            AggregateMode::Single, group.clone(), aggs.clone(), vec![None; aggs.len()],
+            Arc::new(TestMemoryExec::try_new(&[batches.clone()], schema.clone(), None)?),
+            schema.clone(),
+        )?;
+        let ctx = aggregate_context(128 << 10);
+        let output = collect(plan.execute(0, ctx.clone())?).await?;
+        let mut seen = std::collections::BTreeSet::new();
+        for batch in output {
+            let days = batch.column(0).as_any().downcast_ref::<Date32Array>().unwrap();
+            let labels = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            for (row, day) in days.iter().enumerate() {
+                assert!(seen.insert(day));
+                let i = day.map_or(0, |day| (day + 4096) % 32);
+                assert_eq!(labels.is_null(row), i % 3 == 0);
+                if i % 3 != 0 { assert_eq!(labels.value(row), "x"); }
+                if count {
+                    let counts = batch.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+                    assert_eq!(counts.value(row), if day.is_none() { 512 } else { 2 });
+                }
+            }
+        }
+        assert_eq!(seen.len(), 256 * 31 + 1);
+        assert!(plan.metrics().unwrap().spill_count().unwrap() > 0);
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+    }
+    Ok(())
+}

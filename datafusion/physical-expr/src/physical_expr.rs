@@ -50,6 +50,16 @@ pub fn add_offset_to_expr(
     .data()
 }
 
+// Arc equality can short-circuit on pointer identity for Eq. A projected-away
+// column is a placeholder and cannot prove equality even with itself.
+fn physical_expr_equal(lhs: &Arc<dyn PhysicalExpr>, rhs: &Arc<dyn PhysicalExpr>) -> bool {
+    if Arc::ptr_eq(lhs, rhs) {
+        !lhs.as_any().is::<expressions::UnKnownColumn>()
+    } else {
+        lhs.as_ref().eq(rhs.as_ref())
+    }
+}
+
 /// This function is similar to the `contains` method of `Vec`. It finds
 /// whether `expr` is among `physical_exprs`.
 pub fn physical_exprs_contains(
@@ -58,7 +68,7 @@ pub fn physical_exprs_contains(
 ) -> bool {
     physical_exprs
         .iter()
-        .any(|physical_expr| physical_expr.eq(expr))
+        .any(|physical_expr| physical_expr_equal(physical_expr, expr))
 }
 
 /// Checks whether the given physical expression slices are equal.
@@ -66,7 +76,8 @@ pub fn physical_exprs_equal(
     lhs: &[Arc<dyn PhysicalExpr>],
     rhs: &[Arc<dyn PhysicalExpr>],
 ) -> bool {
-    lhs.len() == rhs.len() && izip!(lhs, rhs).all(|(lhs, rhs)| lhs.eq(rhs))
+    lhs.len() == rhs.len()
+        && izip!(lhs, rhs).all(|(lhs, rhs)| physical_expr_equal(lhs, rhs))
 }
 
 /// Checks whether the given physical expression slices are equal in the sense

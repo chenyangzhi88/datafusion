@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::Waker;
@@ -30,28 +30,19 @@ use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream};
 
 use super::in_progress_spill_file::InProgressSpillFile;
 use super::spill_manager::SpillManager;
+use super::task::SpillTask;
 
 /// Shared state between the writer and readers of a spill pool.
 /// This contains the queue of files and coordination state.
 ///
-/// # Locking Design
-///
-/// This struct uses **fine-grained locking** with nested `Arc<Mutex<>>`:
-/// - `SpillPoolShared` is wrapped in `Arc<Mutex<>>` (outer lock)
-/// - Each `ActiveSpillFileShared` is wrapped in `Arc<Mutex<>>` (inner lock)
-///
-/// This enables:
-/// 1. **Short critical sections**: The outer lock is held only for queue operations
-/// 2. **I/O outside locks**: Disk I/O happens while holding only the file-specific lock
-/// 3. **Concurrent operations**: Reader can access the queue while writer does I/O
-///
-/// **Lock ordering discipline**: Never hold both locks simultaneously to prevent deadlock.
-/// Always: acquire outer lock → release outer lock → acquire inner lock (if needed).
+/// The queue lock is never nested with a file lock. Only a blocking
+/// producer takes the writer lock, then briefly the publication lock.
+/// Readers take only the publication lock, never the writer lock.
 struct SpillPoolShared {
     /// Queue of ALL files (including the current write file if it exists).
     /// Readers always read from the front of this queue (FIFO).
-    /// Each file has its own lock to enable concurrent reader/writer access.
-    files: VecDeque<Arc<Mutex<ActiveSpillFileShared>>>,
+    /// Each file publishes its progress independently of its write lock.
+    files: VecDeque<Arc<ActiveSpillFileShared>>,
     /// SpillManager for creating files and tracking metrics
     spill_manager: Arc<SpillManager>,
     /// Pool-level waker to notify when new files are available (single reader)
@@ -59,12 +50,14 @@ struct SpillPoolShared {
     /// Whether the writer has been dropped (no more files will be added)
     writer_dropped: bool,
     /// Writer's reference to the current file (shared by all cloned writers).
-    /// Has its own lock to allow I/O without blocking queue access.
-    current_write_file: Option<Arc<Mutex<ActiveSpillFileShared>>>,
+    /// The queue never waits for a file lock.
+    current_write_file: Option<Arc<ActiveSpillFileShared>>,
     /// Number of active writer clones. Only when this reaches zero should
     /// `writer_dropped` be set to true. This prevents premature EOF signaling
     /// when one writer clone is dropped while others are still active.
     active_writer_count: usize,
+    /// Own the last asynchronous footer until the reader is done.
+    closing: Option<SpillTask<()>>,
 }
 
 impl SpillPoolShared {
@@ -77,6 +70,7 @@ impl SpillPoolShared {
             writer_dropped: false,
             current_write_file: None,
             active_writer_count: 1,
+            closing: None,
         }
     }
 
@@ -150,7 +144,7 @@ impl SpillPoolWriter {
     ///      │
     ///      ▼
     /// Yes: finish() current file
-    ///      Mark writer_finished = true
+    ///      Clear the file writer
     ///      Wake readers
     ///      │
     ///      ▼
@@ -161,87 +155,92 @@ impl SpillPoolWriter {
     ///
     /// Returns an error if disk I/O fails or disk quota is exceeded.
     pub fn push_batch(&self, batch: &RecordBatch) -> Result<()> {
+        self.push_batch_count(batch).map(|_| ())
+    }
+
+    pub(crate) async fn push_batch_async(&self, batch: RecordBatch) -> Result<usize> {
+        let writer = self.clone();
+        SpillTask::spawn(move || writer.push_batch_count(&batch)).await
+    }
+
+    /// A single repartition marker must drain every physical IPC batch.
+    pub(crate) fn push_batch_count(&self, batch: &RecordBatch) -> Result<usize> {
         if batch.num_rows() == 0 {
             // Skip empty batches
-            return Ok(());
+            return Ok(0);
         }
 
-        let batch_size = batch.get_array_memory_size();
-
-        // Fine-grained locking: Lock shared state briefly for queue access
-        let mut shared = self.shared.lock();
-
-        // Create new file if we don't have one yet
-        if shared.current_write_file.is_none() {
-            let spill_manager = Arc::clone(&shared.spill_manager);
-            // Release shared lock before disk I/O (fine-grained locking)
-            drop(shared);
-
-            let writer = spill_manager.create_in_progress_file("SpillPool")?;
-            // Clone the file so readers can access it immediately
-            let file = writer.file().expect("InProgressSpillFile should always have a file when it is first created").clone();
-
-            let file_shared = Arc::new(Mutex::new(ActiveSpillFileShared {
-                writer: Some(writer),
-                file: Some(file), // Set immediately so readers can access it
-                batches_written: 0,
-                estimated_size: 0,
-                writer_finished: false,
-                waker: None,
-            }));
-
-            // Re-acquire lock and push to shared queue
-            shared = self.shared.lock();
-            shared.files.push_back(Arc::clone(&file_shared));
-            shared.current_write_file = Some(file_shared);
-            shared.wake(); // Wake readers waiting for new files
-        }
-
-        let current_write_file = shared.current_write_file.take();
-        // Release shared lock before file I/O (fine-grained locking)
-        // This allows readers to access the queue while we do disk I/O
-        drop(shared);
-
-        // Write batch to current file - lock only the specific file
-        if let Some(current_file) = current_write_file {
-            // Now lock just this file for I/O (separate from shared lock)
-            let mut file_shared = current_file.lock();
-
-            // Append the batch
-            if let Some(ref mut writer) = file_shared.writer {
-                writer.append_batch(batch)?;
-                // make sure we flush the writer for readers
-                writer.flush()?;
-                file_shared.batches_written += 1;
-                file_shared.estimated_size += batch_size;
-            }
-
-            // Wake reader waiting on this specific file
-            file_shared.wake();
-
-            // Check if we need to rotate
-            let needs_rotation = file_shared.estimated_size > self.max_file_size_bytes;
-
-            if needs_rotation {
-                // Finish the IPC writer
-                if let Some(mut writer) = file_shared.writer.take() {
-                    writer.finish()?;
+        loop {
+            let current = self.current_file()?;
+            let mut file = current.writer.lock();
+            // A cancelled waiter must not retire someone else's healthy file.
+            super::task::check_cancelled()?;
+            let Some(writer) = file.as_mut() else {
+                // Another producer rotated after we cloned this Arc.
+                drop(file);
+                self.retire(&current);
+                continue;
+            };
+            let mut written = 0;
+            let mut bytes = 0usize;
+            let result = writer
+                .append_measured(batch, |part| {
+                    written += 1;
+                    bytes = bytes.saturating_add(part.get_array_memory_size());
+                    Ok(())
+                })
+                .and_then(|_| writer.flush());
+            if result.is_ok() {
+                let mut published = current.published.lock();
+                published.batches_written += written;
+                published.estimated_size = published.estimated_size.saturating_add(bytes);
+                published.wake();
+                if published.estimated_size <= self.max_file_size_bytes {
+                    return Ok(written);
                 }
-                // Mark as finished so readers know not to wait for more data
-                file_shared.writer_finished = true;
-                // Wake reader waiting on this file (it's now finished)
-                file_shared.wake();
-                // Don't put back current_write_file - let it rotate
-            } else {
-                // Release file lock
-                drop(file_shared);
-                // Put back the current file for further writing
-                let mut shared = self.shared.lock();
-                shared.current_write_file = Some(current_file);
             }
+            let result = current.close(&mut file, result);
+            drop(file);
+            self.retire(&current);
+            return result.map(|_| written);
         }
+    }
 
-        Ok(())
+    // Writers, last-writer Drop and reader poll never nest the queue and
+    // file locks. Clone under the queue lock, release it before I/O, and
+    // release the file lock before changing the queue again.
+    fn current_file(&self) -> Result<Arc<ActiveSpillFileShared>> {
+        let manager = {
+            let shared = self.shared.lock();
+            if let Some(file) = &shared.current_write_file {
+                return Ok(Arc::clone(file));
+            }
+            Arc::clone(&shared.spill_manager)
+        };
+        let writer = manager.create_in_progress_file("SpillPool")?;
+        let mut shared = self.shared.lock();
+        if let Some(file) = &shared.current_write_file {
+            // The unused empty file drops after the queue guard.
+            return Ok(Arc::clone(file));
+        }
+        let file = Arc::new(ActiveSpillFileShared {
+            published: Mutex::new(Published {
+                file: Some(writer.file().expect("new spill file").clone()),
+                ..Default::default()
+            }),
+            writer: Mutex::new(Some(writer)),
+        });
+        shared.files.push_back(Arc::clone(&file));
+        shared.current_write_file = Some(Arc::clone(&file));
+        shared.wake();
+        Ok(file)
+    }
+
+    fn retire(&self, file: &Arc<ActiveSpillFileShared>) {
+        let mut shared = self.shared.lock();
+        if shared.current_write_file.as_ref().is_some_and(|f| Arc::ptr_eq(f, file)) {
+            shared.current_write_file = None;
+        }
     }
 }
 
@@ -258,27 +257,28 @@ impl Drop for SpillPoolWriter {
             return;
         }
 
-        // Finalize the current file when the last writer is dropped
-        if let Some(current_file) = shared.current_write_file.take() {
-            // Release shared lock before locking file
+        if let Some(file) = shared.current_write_file.take() {
             drop(shared);
-
-            let mut file_shared = current_file.lock();
-
-            // Finish the current writer if it exists
-            if let Some(mut writer) = file_shared.writer.take() {
-                // Ignore errors on drop - we're in destructor
-                let _ = writer.finish();
+            // Only producers and the single reader own the queue. With no
+            // reader left, discard the file without writing a footer.
+            if Arc::strong_count(&self.shared) == 1 {
+                return;
             }
-
-            // Mark as finished so readers know not to wait for more data
-            file_shared.writer_finished = true;
-
-            // Wake reader waiting on this file (it's now finished)
-            file_shared.wake();
-
-            drop(file_shared);
+            // A synchronous caller outside Tokio still owns its own I/O.
+            let close = move || {
+                // Drop has always been best-effort. Explicit rotation above
+                // still propagates the original finish error to the producer.
+                let _ = file.close(&mut file.writer.lock(), Ok(()));
+                Ok(())
+            };
+            let closing = if tokio::runtime::Handle::try_current().is_ok() {
+                Some(SpillTask::spawn(close))
+            } else {
+                let _ = close();
+                None
+            };
             shared = self.shared.lock();
+            shared.closing = closing;
         }
 
         // Mark writer as dropped and wake pool-level readers
@@ -367,7 +367,7 @@ impl Drop for SpillPoolWriter {
 ///                │             └─▶ Yes ──▶ Continue writing
 ///                ▼
 ///          finish()                   Reader catches up:
-///          writer_finished = true     batches_read == batches_written
+///          writer = None              batches_read == batches_written
 ///          wake readers                       │
 ///                │                            ▼
 ///                └─────────────────────▶ Returns Poll::Ready(None)
@@ -475,25 +475,41 @@ pub fn channel(
     (writer, Box::pin(reader))
 }
 
-/// Shared state between writer and readers for an active spill file.
-/// Protected by a Mutex to coordinate between concurrent readers and the writer.
 struct ActiveSpillFileShared {
-    /// Writer handle - taken (set to None) when finish() is called
-    writer: Option<InProgressSpillFile>,
-    /// The spill file, set when the writer finishes.
+    writer: Mutex<Option<InProgressSpillFile>>,
+    published: Mutex<Published>,
+}
+
+#[derive(Default)]
+struct Published {
+    finished: bool,
+    /// The spill file, set when the writer opens it.
     /// Taken by the reader when creating a stream (the file stays open via file handles).
     file: Option<RefCountedTempFile>,
     /// Total number of batches written to this file
     batches_written: usize,
     /// Estimated size in bytes of data written to this file
     estimated_size: usize,
-    /// Whether the writer has finished writing to this file
-    writer_finished: bool,
     /// Waker for reader waiting on this specific file (SPSC: only one reader)
     waker: Option<Waker>,
 }
 
 impl ActiveSpillFileShared {
+    // Publish EOF even on append, flush or finish failure. Readers can
+    // still drain all previously flushed batches before advancing.
+    fn close(&self, writer: &mut Option<InProgressSpillFile>, status: Result<()>) -> Result<()> {
+        let result = match writer.take() {
+            Some(mut writer) => status.and_then(|_| writer.finish().map(drop)),
+            None => status,
+        };
+        let mut published = self.published.lock();
+        published.finished = true;
+        published.wake();
+        result
+    }
+}
+
+impl Published {
     /// Registers a waker to be notified when new data is written to this file
     fn register_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
@@ -518,7 +534,7 @@ struct SpillFileReader {
 
 struct SpillFile {
     /// Shared coordination state (contains writer and batch counts)
-    shared: Arc<Mutex<ActiveSpillFileShared>>,
+    shared: Arc<ActiveSpillFileShared>,
     /// Reader state (lazy-initialized, owned by this SpillFile)
     reader: Option<SpillFileReader>,
     /// Spill manager for creating readers
@@ -536,7 +552,7 @@ impl Stream for SpillFile {
 
         // Step 1: Lock shared state and check coordination
         let (should_read, file) = {
-            let mut shared = self.shared.lock();
+            let mut shared = self.shared.published.lock();
 
             // Determine if we can read
             let batches_read = self.reader.as_ref().map_or(0, |r| r.batches_read);
@@ -549,7 +565,7 @@ impl Stream for SpillFile {
                     None
                 };
                 (true, file)
-            } else if shared.writer_finished {
+            } else if shared.finished {
                 // No more data and writer is done - EOF
                 return Poll::Ready(None);
             } else {
@@ -578,7 +594,7 @@ impl Stream for SpillFile {
             } else {
                 // File not available yet (writer hasn't finished or already taken)
                 // Register waker and wait for file to be ready
-                let mut shared = self.shared.lock();
+                let mut shared = self.shared.published.lock();
                 shared.register_waker(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -672,9 +688,7 @@ impl Stream for SpillPoolReader {
                         return Poll::Ready(Some(Err(e)));
                     }
                     Poll::Ready(None) => {
-                        // Current file stream exhausted
-                        // Check if this file is marked as writer_finished
-                        let writer_finished = { file.shared.lock().writer_finished };
+                        let writer_finished = file.shared.published.lock().finished;
 
                         if writer_finished {
                             // File is complete, pop it from the queue and move to next
@@ -695,6 +709,13 @@ impl Stream for SpillPoolReader {
                         // File not ready yet (waiting for writer)
                         // Register waker so we get notified when writer adds more batches
                         let mut shared = self.shared.lock();
+                        if let Some(close) = &mut shared.closing {
+                            if let Poll::Ready(result) = close.poll_unpin(cx) {
+                                shared.closing = None;
+                                result?;
+                                continue;
+                            }
+                        }
                         shared.register_waker(cx.waker().clone());
                         return Poll::Pending;
                     }
@@ -723,6 +744,11 @@ impl Stream for SpillPoolReader {
 
             // No files in queue - check if writer is done
             if shared.writer_dropped {
+                if let Some(close) = &mut shared.closing {
+                    let result = futures::ready!(close.poll_unpin(cx));
+                    shared.closing = None;
+                    result?;
+                }
                 // Writer is done and no more files will be added - EOF
                 return Poll::Ready(None);
             }

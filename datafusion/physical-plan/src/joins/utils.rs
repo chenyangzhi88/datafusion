@@ -70,7 +70,6 @@ use datafusion_common::{
 use datafusion_expr::Operator;
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     LexOrdering, PhysicalExpr, PhysicalExprRef, add_offset_to_expr,
     add_offset_to_physical_sort_exprs,
@@ -82,43 +81,27 @@ use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, ready};
 use parking_lot::Mutex;
 
-/// Checks whether the schemas "left" and "right" and columns "on" represent a valid join.
-/// They are valid whenever their columns' intersection equals the set `on`
+/// Verify every referenced column at its actual ordinal. A join on one
+/// column need not hash and clone every payload name in both input schemas.
 pub fn check_join_is_valid(left: &Schema, right: &Schema, on: JoinOnRef) -> Result<()> {
-    let left: HashSet<Column> = left
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| Column::new(f.name(), idx))
-        .collect();
-    let right: HashSet<Column> = right
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| Column::new(f.name(), idx))
-        .collect();
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 
-    check_join_set_is_valid(&left, &right, on)
-}
-
-/// Checks whether the sets left, right and on compose a valid join.
-/// They are valid whenever their intersection equals the set `on`
-fn check_join_set_is_valid(
-    left: &HashSet<Column>,
-    right: &HashSet<Column>,
-    on: &[(PhysicalExprRef, PhysicalExprRef)],
-) -> Result<()> {
-    let on_left = &on
-        .iter()
-        .flat_map(|on| collect_columns(&on.0))
-        .collect::<HashSet<_>>();
-    let left_missing = on_left.difference(left).collect::<HashSet<_>>();
-
-    let on_right = &on
-        .iter()
-        .flat_map(|on| collect_columns(&on.1))
-        .collect::<HashSet<_>>();
-    let right_missing = on_right.difference(right).collect::<HashSet<_>>();
+    let check = |schema: &Schema, expr: &PhysicalExprRef, missing: &mut HashSet<Column>| {
+        expr.apply(|node| {
+            if let Some(column) = node.as_any().downcast_ref::<Column>()
+                && !schema.fields().get(column.index()).is_some_and(|f| f.name() == column.name())
+            {
+                missing.insert(column.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    };
+    let mut left_missing = HashSet::new();
+    let mut right_missing = HashSet::new();
+    for (l, r) in on {
+        check(left, l, &mut left_missing)?;
+        check(right, r, &mut right_missing)?;
+    }
 
     if !left_missing.is_empty() | !right_missing.is_empty() {
         return plan_err!(
@@ -225,7 +208,7 @@ pub struct ColumnIndex {
 
 /// Returns the output field given the input field. Outer joins may
 /// insert nulls even if the input was not null
-fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> Field {
+fn output_join_field(old_field: &Arc<Field>, join_type: &JoinType, is_left: bool) -> Arc<Field> {
     let force_nullable = match join_type {
         JoinType::Inner => false,
         JoinType::Left => !is_left, // right input is padded with nulls
@@ -239,10 +222,10 @@ fn output_join_field(old_field: &Field, join_type: &JoinType, is_left: bool) -> 
         JoinType::RightMark => false,
     };
 
-    if force_nullable {
-        old_field.clone().with_nullable(true)
+    if force_nullable && !old_field.is_nullable() {
+        Arc::new(old_field.as_ref().clone().with_nullable(true))
     } else {
-        old_field.clone()
+        Arc::clone(old_field)
     }
 }
 
@@ -294,7 +277,7 @@ pub fn build_join_schema(
         JoinType::LeftSemi | JoinType::LeftAnti => left_fields().unzip(),
         JoinType::LeftMark => {
             let right_field = once((
-                Field::new("mark", DataType::Boolean, false),
+                Arc::new(Field::new("mark", DataType::Boolean, false)),
                 ColumnIndex {
                     index: 0,
                     side: JoinSide::None,
@@ -305,7 +288,7 @@ pub fn build_join_schema(
         JoinType::RightSemi | JoinType::RightAnti => right_fields().unzip(),
         JoinType::RightMark => {
             let left_field = once((
-                Field::new("mark", DataType::Boolean, false),
+                Arc::new(Field::new("mark", DataType::Boolean, false)),
                 ColumnIndex {
                     index: 0,
                     side: JoinSide::None,
@@ -987,20 +970,279 @@ pub(crate) fn apply_join_filter_to_indices(
 
 /// Creates a [RecordBatch] with zero columns but the given row count.
 /// Used when a join has an empty projection (e.g. `SELECT count(1) ...`).
-fn new_empty_schema_batch(schema: &Schema, row_count: usize) -> Result<RecordBatch> {
+pub(super) fn new_empty_schema_batch(schema: &Arc<Schema>, row_count: usize) -> Result<RecordBatch> {
     let options = RecordBatchOptions::new().with_row_count(Some(row_count));
     Ok(RecordBatch::try_new_with_options(
-        Arc::new(schema.clone()),
+        Arc::clone(schema),
         vec![],
         &options,
     )?)
+}
+
+// Cardinality alone is not a proof: fanout can hide missing rows. Check
+// endpoints before walking a candidate, once per side, after outer alignment.
+fn contiguous_start<T: ArrowPrimitiveType>(
+    indices: &PrimitiveArray<T>,
+    rows: usize,
+) -> Option<usize> {
+    let len = indices.len();
+    if len < rows.div_ceil(2) || len > rows || indices.null_count() != 0 {
+        return None;
+    }
+    let ids = indices.values();
+    let start = ids.first()?.to_usize()?;
+    let end = start.checked_add(len)?;
+    (end <= rows && ids.last()?.to_usize()? == end - 1
+        && ids.iter().enumerate().all(|(i, v)| v.to_usize() == Some(start + i)))
+        .then_some(start)
+}
+
+// A small slice must not pin a large allocation. A fixed-width partial
+// slice can share when the original buffers fit in the rounded take payload.
+fn selected_slice(array: &ArrayRef, start: Option<usize>, len: usize) -> Option<ArrayRef> {
+    let start = start?;
+    if len == array.len() {
+        return Some(Arc::clone(array));
+    }
+    let width = array.data_type().primitive_width()?;
+    let bytes = len.checked_mul(width)?.checked_next_multiple_of(64)?;
+    (array.get_buffer_memory_size() <= bytes).then(|| array.slice(start, len))
+}
+
+// A dense, gap-containing probe selection often has many adjacent rows.
+// No mask, run list, or full-size copy of the unselected payload is needed.
+pub(super) fn dense_probe(indices: &UInt32Array, rows: usize) -> bool {
+    let n = indices.len();
+    if n < 64 || n >= rows || n < rows.div_ceil(2) || indices.null_count() != 0
+        || indices.value(n - 1) as usize >= rows
+    {
+        return false;
+    }
+    let mut runs = 1;
+    for pair in indices.values().windows(2) {
+        if pair[0] >= pair[1] {
+            return false;
+        }
+        if pair[1] - pair[0] != 1 {
+            runs += 1;
+            if runs > n / 4 {
+                return false;
+            }
+        }
+    }
+    // At least four payload copies are replaced by each run on average.
+    true
+}
+
+fn take_probe_bytes(array: &BinaryArray, indices: &UInt32Array) -> Result<ArrayRef> {
+    use arrow::buffer::OffsetBuffer;
+
+    let rows = indices.values();
+    let source = array.value_offsets();
+    let validity = array.nulls().filter(|n| n.null_count() != 0);
+    // A NULL slot can own arbitrary bytes. Do not copy hidden payload.
+    if let Some(nulls) = validity
+        && rows.iter().any(|&row| {
+            let i = row as usize;
+            nulls.is_null(i) && source[i] != source[i + 1]
+        })
+    {
+        return Ok(take(array, indices, None)?);
+    }
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    offsets.push(0_i32);
+    // Each run has a single offset adjustment. A strictly increasing
+    // subsequence fits the original i32 offset domain.
+    let mut size = 0;
+    for run in rows.chunk_by(|a, b| *b - *a == 1) {
+        let start = run[0] as usize;
+        let end = start + run.len();
+        let skipped = source[start] - size;
+        offsets.extend(source[start + 1..=end].iter().map(|&x| x - skipped));
+        size = source[end] - skipped;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut bits = validity.map(|_| BooleanBufferBuilder::new(rows.len()));
+    for run in rows.chunk_by(|a, b| *b - *a == 1) {
+        let start = run[0] as usize;
+        let end = start + run.len();
+        bytes.extend_from_slice(&array.value_data()[source[start] as usize..source[end] as usize]);
+        if let (Some(bits), Some(nulls)) = (&mut bits, validity) {
+            let base = nulls.offset();
+            bits.append_packed_range(base + start..base + end, nulls.validity());
+        }
+    }
+    let nulls = bits.map(|mut bits| NullBuffer::new(bits.finish()));
+    Ok(Arc::new(BinaryArray::try_new(
+        OffsetBuffer::new(offsets.into()), bytes.into(), nulls,
+    )?))
+}
+
+/// Merge in the caller's index order. Each input batch was charged independently,
+/// so a small reservation rules out overflow without inspecting any offsets.
+/// None means the consumer needs an unchanged schema even inside the join.
+pub(crate) fn concat_join_batches<'a, const LIMIT: usize>(
+    schema: &Arc<Schema>,
+    batches: impl Iterator<Item = &'a RecordBatch> + Clone,
+    keys: Option<&[PhysicalExprRef]>,
+    reservation: &mut datafusion_execution::memory_pool::MemoryReservation,
+    memory: &metrics::Gauge,
+) -> Result<RecordBatch> {
+    if reservation.size() <= LIMIT {
+        return Ok(compute::concat_batches(schema, batches)?);
+    }
+    let mut wide = vec![];
+    for (index, field) in schema.fields().iter().enumerate() {
+        if !matches!(field.data_type(), DataType::Utf8 | DataType::Binary) {
+            continue;
+        }
+        let bytes = batches.clone().map(|batch| {
+            let col = batch.column(index);
+            let offsets = if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+                a.value_offsets()
+            } else {
+                col.as_any().downcast_ref::<BinaryArray>().unwrap().value_offsets()
+            };
+            (offsets[batch.num_rows()] - offsets[0]) as u64
+        }).sum::<u64>();
+        if bytes > LIMIT as u64 {
+            wide.push(index);
+        }
+    }
+    if wide.is_empty() {
+        return Ok(compute::concat_batches(schema, batches)?);
+    }
+
+    // Hashing uses the original input. The equality check must see exactly
+    // the same key types and values after concatenation.
+    let Some(keys) = keys else {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "Join build columns {wide:?} exceed the 32-bit offset limit and require the original schema"
+        )));
+    };
+    for key in keys {
+        if datafusion_physical_expr::utils::collect_columns(key).iter()
+            .any(|col| wide.contains(&col.index()))
+        {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "Join build key {key} exceeds the 32-bit offset limit"
+            )));
+        }
+    }
+
+    let count = batches.clone().count();
+    let rows = batches.clone().map(RecordBatch::num_rows).sum::<usize>();
+    // Payload buffers remain charged to the input. Reserve the view words,
+    // validity and buffer handles (including builder capacity rounding).
+    if count >= u32::MAX as usize {
+        return Err(DataFusionError::ResourcesExhausted(
+            "Too many join build buffers for 32-bit view indices".into(),
+        ));
+    }
+    let extra = rows.saturating_mul(16).saturating_add(rows.div_ceil(8))
+        .saturating_add(count.saturating_mul(2 * size_of::<arrow::buffer::Buffer>()))
+        .saturating_add(256).saturating_mul(wide.len());
+    reservation.try_grow(extra)?;
+    memory.add(extra);
+
+    macro_rules! views {
+        ($index:expr, $array:ty, $builder:ty) => {{
+            let mut builder = <$builder>::with_capacity(rows);
+            for batch in batches.clone() {
+                let array = batch.column($index).as_any().downcast_ref::<$array>().unwrap();
+                let offsets = array.value_offsets();
+                let base = offsets[0];
+                let len = (offsets[array.len()] - base) as usize;
+                if len >= u32::MAX as usize {
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "Join build block exceeds the Arrow view buffer limit".into(),
+                    ));
+                }
+                let block = builder.append_block(
+                    array.values().slice_with_length(base as usize, len),
+                );
+                for (i, pair) in offsets.windows(2).enumerate() {
+                    if array.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        // SAFETY: append_block registered this slice. The block
+                        // count and length fit u32. Validated source offsets
+                        // delimit a range inside it after rebasing, and each
+                        // non-null StringArray value is already valid UTF-8.
+                        unsafe {
+                            builder.append_view_unchecked(
+                                block, (pair[0] - base) as u32, (pair[1] - pair[0]) as u32,
+                            );
+                        }
+                    }
+                }
+            }
+            Arc::new(builder.finish()) as ArrayRef
+        }};
+    }
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    let mut fields = schema.fields().to_vec();
+    for (i, field) in fields.iter_mut().enumerate() {
+        if wide.contains(&i) {
+            let array = if field.data_type() == &DataType::Utf8 {
+                views!(i, StringArray, arrow::array::StringViewBuilder)
+            } else {
+                views!(i, BinaryArray, arrow::array::BinaryViewBuilder)
+            };
+            *field = Arc::new(field.as_ref().clone().with_data_type(array.data_type().clone()));
+            columns.push(array);
+        } else {
+            let parts = batches.clone().map(|b| b.column(i).as_ref()).collect::<Vec<_>>();
+            columns.push(compute::concat(&parts)?);
+        }
+    }
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}
+
+/// Only materialize surviving rows, including join filter inputs and null
+/// extensions. Never narrow a whole build column back to i32 offsets.
+pub(super) fn restore_join_bytes<const LIMIT: usize>(
+    array: ArrayRef,
+    target: &DataType,
+) -> Result<ArrayRef> {
+    // A null take index can carry the view of row zero. Arrow's view cast
+    // counts even those lengths for capacity, so size and build together.
+    macro_rules! restore {
+        ($view:ty, $builder:ty) => {{
+            let input = array.as_any().downcast_ref::<$view>().unwrap();
+            let views = input.views();
+            let bytes = match input.nulls() {
+                Some(nulls) if nulls.null_count() != 0 => nulls.valid_indices()
+                    .map(|i| views[i] as u32 as u64).sum::<u64>(),
+                _ => views.iter().map(|v| *v as u32 as u64).sum::<u64>(),
+            };
+            if bytes > LIMIT as u64 {
+                return Err(DataFusionError::ResourcesExhausted(
+                    "Join output batch exceeds the 32-bit offset limit".into(),
+                ));
+            }
+            let mut builder = <$builder>::with_capacity(input.len(), bytes as usize);
+            for value in input.iter() {
+                builder.append_option(value);
+            }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        }};
+    }
+    match (array.data_type(), target) {
+        (DataType::Utf8View, DataType::Utf8) =>
+            restore!(StringViewArray, arrow::array::StringBuilder),
+        (DataType::BinaryView, DataType::Binary) =>
+            restore!(BinaryViewArray, arrow::array::BinaryBuilder),
+        _ => Ok(array),
+    }
 }
 
 /// Returns a new [RecordBatch] by combining the `left` and `right` according to `indices`.
 /// The resulting batch has [Schema] `schema`.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn build_batch_from_indices(
-    schema: &Schema,
+    schema: &Arc<Schema>,
     build_input_buffer: &RecordBatch,
     probe_batch: &RecordBatch,
     build_indices: &UInt64Array,
@@ -1025,6 +1267,9 @@ pub(crate) fn build_batch_from_indices(
     // 2. based on the pick, `take` items from the different RecordBatches
     let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(schema.fields().len());
 
+    let mut build_start = None;
+    let mut probe_start = None;
+    let mut dense = None;
     for column_index in column_indices {
         let array = if column_index.side == JoinSide::None {
             // For mark joins, the mark column is a true if the indices is not null, otherwise it will be false
@@ -1037,6 +1282,12 @@ pub(crate) fn build_batch_from_indices(
                 // where n is the length of the index array.
                 assert_eq!(build_indices.null_count(), build_indices.len());
                 new_null_array(array.data_type(), build_indices.len())
+            } else if let Some(slice) = selected_slice(
+                array,
+                *build_start.get_or_insert_with(|| contiguous_start(build_indices, array.len())),
+                build_indices.len(),
+            ) {
+                slice
             } else {
                 take(array.as_ref(), build_indices, None)?
             }
@@ -1045,21 +1296,36 @@ pub(crate) fn build_batch_from_indices(
             if array.is_empty() || probe_indices.null_count() == probe_indices.len() {
                 assert_eq!(probe_indices.null_count(), probe_indices.len());
                 new_null_array(array.data_type(), probe_indices.len())
+            } else if let Some(slice) = selected_slice(
+                array,
+                *probe_start.get_or_insert_with(|| contiguous_start(probe_indices, array.len())),
+                probe_indices.len(),
+            ) {
+                slice
+            } else if let Some(bytes) = array.as_any().downcast_ref::<BinaryArray>()
+                && *dense.get_or_insert_with(|| dense_probe(probe_indices, array.len()))
+            {
+                take_probe_bytes(bytes, probe_indices)?
             } else {
                 take(array.as_ref(), probe_indices, None)?
             }
         };
 
-        columns.push(array);
+        if matches!(array.data_type(), DataType::Utf8View | DataType::BinaryView) {
+            columns.push(restore_join_bytes::<{ i32::MAX as usize }>(
+                array, schema.field(columns.len()).data_type(),
+            )?);
+        } else {
+            columns.push(array);
+        }
     }
-    Ok(RecordBatch::try_new(Arc::new(schema.clone()), columns)?)
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Returns a new [RecordBatch] resulting of a join where the build/left side is empty.
 /// The resulting batch has [Schema] `schema`.
 pub(crate) fn build_batch_empty_build_side(
-    schema: &Schema,
-    build_batch: &RecordBatch,
+    schema: &Arc<Schema>,
     probe_batch: &RecordBatch,
     column_indices: &[ColumnIndex],
     join_type: JoinType,
@@ -1072,7 +1338,7 @@ pub(crate) fn build_batch_empty_build_side(
         | JoinType::LeftSemi
         | JoinType::RightSemi
         | JoinType::LeftAnti
-        | JoinType::LeftMark => Ok(RecordBatch::new_empty(Arc::new(schema.clone()))),
+        | JoinType::LeftMark => Ok(RecordBatch::new_empty(Arc::clone(schema))),
 
         // the remaining joins will return data for the right columns and null for the left ones
         JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightMark => {
@@ -1086,10 +1352,7 @@ pub(crate) fn build_batch_empty_build_side(
             for column_index in column_indices {
                 let array = match column_index.side {
                     // left -> null array
-                    JoinSide::Left => new_null_array(
-                        build_batch.column(column_index.index).data_type(),
-                        num_rows,
-                    ),
+                    JoinSide::Left => new_null_array(schema.field(columns.len()).data_type(), num_rows),
                     // right -> respective right array
                     JoinSide::Right => Arc::clone(probe_batch.column(column_index.index)),
                     // right mark -> unset boolean array as there are no matches on the left side
@@ -1102,7 +1365,7 @@ pub(crate) fn build_batch_empty_build_side(
                 columns.push(array);
             }
 
-            Ok(RecordBatch::try_new(Arc::new(schema.clone()), columns)?)
+            Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
         }
     }
 }
@@ -1267,6 +1530,21 @@ where
             (!bitmap.get_bit(idx - offset)).then_some(T::Native::from_usize(idx))
         })
         .collect()
+}
+
+/// A filter-free ArrayMap existence probe produces at most one hit per
+/// row, in increasing order. Emit the gaps without rebuilding a bitmap.
+pub(super) fn unmatched_probe_rows(range: Range<usize>, hits: &UInt32Array) -> UInt32Array {
+    let mut rows = Vec::with_capacity(range.len() - hits.len());
+    let mut next = range.start;
+    for &hit in hits.values().iter() {
+        let index = hit as usize;
+        debug_assert!(next <= index && index < range.end);
+        rows.extend((next..index).map(|i| i as u32));
+        next = index + 1;
+    }
+    rows.extend((next..range.end).map(|i| i as u32));
+    UInt32Array::from(rows)
 }
 
 /// Returns intersection of `range` and `input_indices` omitting duplicates
@@ -1781,8 +2059,49 @@ pub(super) fn equal_rows_arr(
         return Ok((Vec::<u64>::new().into(), Vec::<u32>::new().into()));
     };
 
+    // Compare the actual keys even for a unique hash table. If every
+    // candidate matches, avoid gathering two key arrays and filtering
+    // the indices. A collision or a NULL takes the ordinary equality path.
+    if indices_left.len() >= 64 && indices_left.len() == indices_right.len()
+        && left_arrays.len() == 1 && right_arrays.len() == 1
+        && indices_left.null_count() == 0 && indices_right.null_count() == 0
+        && first_left.null_count() == 0 && first_right.null_count() == 0
+    {
+        macro_rules! all_equal {
+            ($ty:ty) => {{
+                if let (Some(left), Some(right)) = (
+                    first_left.as_any().downcast_ref::<$ty>(),
+                    first_right.as_any().downcast_ref::<$ty>(),
+                ) {
+                    let mut pairs = indices_left.values().iter().zip(indices_right.values().iter());
+                    if pairs.all(|(&l, &r)| {
+                        usize::try_from(l).ok().and_then(|i| left.values().get(i))
+                            .is_some_and(|v| Some(v) == right.values().get(r as usize))
+                    }) {
+                        return Ok((indices_left.clone(), indices_right.clone()));
+                    }
+                }
+            }};
+        }
+        match first_left.data_type() {
+            DataType::Int64 => all_equal!(Int64Array),
+            DataType::UInt64 => all_equal!(UInt64Array),
+            DataType::Int32 => all_equal!(Int32Array),
+            DataType::UInt32 => all_equal!(UInt32Array),
+            _ => {}
+        }
+    }
     let arr_left = take(first_left.as_ref(), indices_left, None)?;
-    let arr_right = take(first_right.as_ref(), indices_right, None)?;
+    let identity = indices_right.len() == first_right.len()
+        && contiguous_start(indices_right, first_right.len()).is_some();
+    let select_probe = |array: &ArrayRef| {
+        if identity && array.len() == indices_right.len() {
+            Ok(Arc::clone(array))
+        } else {
+            take(array.as_ref(), indices_right, None)
+        }
+    };
+    let arr_right = select_probe(first_right)?;
 
     let mut equal: BooleanArray = eq_dyn_null(&arr_left, &arr_right, null_equality)?;
 
@@ -1792,7 +2111,7 @@ pub(super) fn equal_rows_arr(
     equal = iter
         .map(|(left, right)| {
             let arr_left = take(left.as_ref(), indices_left, None)?;
-            let arr_right = take(right.as_ref(), indices_right, None)?;
+            let arr_right = select_probe(right)?;
             eq_dyn_null(arr_left.as_ref(), arr_right.as_ref(), null_equality)
         })
         .try_fold(equal, |acc, equal2| and(&acc, &equal2?))?;
@@ -1944,15 +2263,13 @@ mod tests {
         right: &[Column],
         on: &[(PhysicalExprRef, PhysicalExprRef)],
     ) -> Result<()> {
-        let left = left
-            .iter()
-            .map(|x| x.to_owned())
-            .collect::<HashSet<Column>>();
-        let right = right
-            .iter()
-            .map(|x| x.to_owned())
-            .collect::<HashSet<Column>>();
-        check_join_set_is_valid(&left, &right, on)
+        let schema = |columns: &[Column]| {
+            Schema::new(columns.iter().enumerate().map(|(i, column)| {
+                assert_eq!(column.index(), i);
+                Field::new(column.name(), DataType::Int32, true)
+            }).collect::<Vec<_>>())
+        };
+        check_join_is_valid(&schema(left), &schema(right), on)
     }
 
     #[test]
@@ -2920,19 +3237,13 @@ mod tests {
         // with the correct row count but no columns.
         let empty_schema = Schema::empty();
 
-        let build_batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])),
-            vec![Arc::new(arrow::array::Int32Array::from(vec![1, 2, 3]))],
-        )?;
-
         let probe_batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, true)])),
             vec![Arc::new(arrow::array::Int32Array::from(vec![4, 5, 6, 7]))],
         )?;
 
         let result = build_batch_empty_build_side(
-            &empty_schema,
-            &build_batch,
+            &Arc::new(empty_schema),
             &probe_batch,
             &[], // no column indices with empty projection
             JoinType::Right,

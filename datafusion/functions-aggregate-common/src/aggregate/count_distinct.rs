@@ -18,6 +18,8 @@
 mod bytes;
 mod dict;
 mod native;
+#[cfg(test)]
+mod tests;
 
 pub use bytes::BytesDistinctCountAccumulator;
 pub use bytes::BytesViewDistinctCountAccumulator;

@@ -75,8 +75,11 @@ impl SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let schema = if !plan.inputs().is_empty() {
-            DFSchemaRef::new(merge_schema(&plan.inputs()))
+        let inputs = plan.inputs();
+        let schema = if let [input] = inputs.as_slice() {
+            Arc::clone(input.schema())
+        } else if !inputs.is_empty() {
+            DFSchemaRef::new(merge_schema(&inputs))
         } else if let LogicalPlan::TableScan(scan) = &plan {
             // When predicates are pushed into a table scan, there is no input
             // schema to resolve predicates against, so it must be handled specially

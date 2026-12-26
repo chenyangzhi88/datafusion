@@ -509,6 +509,56 @@ impl CountAccumulator {
 }
 
 impl Accumulator for CountAccumulator {
+    fn try_rolling_frames(
+        &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+        frames: Option<datafusion_expr::RollingFrames<'_>>, mut last: std::ops::Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        if rows.is_empty() || rows.end > input.len() || frames.map_or(last.start != 0 || last.end != rows.start, |f| !f.fits(input.len(), &rows, &last))
+            || self.count.checked_add(input.len() as i64).is_none()
+        {
+            return Ok(None);
+        }
+        // Encoded logical nulls can require a separate materialized bitmap.
+        // Keep those inputs on the native transition path.
+        if matches!(input.data_type(), DataType::Null | DataType::Dictionary(..)
+            | DataType::RunEndEncoded(..) | DataType::Union(..))
+        {
+            return Ok(None);
+        }
+        let nulls = input.nulls();
+        let valid = |range: std::ops::Range<usize>| -> Result<i64> {
+            let Some(bits) = nulls else { return Ok(range.len() as i64) };
+            let mut n = 0;
+            for (offset, i) in range.enumerate() {
+                if offset != 0 && let Some(f) = frames { f.check(offset)?; }
+                n += i64::from(bits.is_valid(i));
+            }
+            Ok(n)
+        };
+        let mut count = self.count;
+        let mut out = arrow::array::Int64Builder::with_capacity(rows.len());
+        for (i, row) in rows.enumerate() {
+            let frame = frames.map_or(0..row + 1, |f| f.at(i));
+            if let Some(f) = frames { f.check(i)?; }
+            let (start, end) = (frame.start, frame.end);
+            let (leave, enter) = if last.is_empty() {
+                (start, start)
+            } else {
+                (last.start, last.end.max(start))
+            };
+            count += valid(enter..end)?;
+            count -= valid(leave..start.min(last.end))?;
+            out.append_value(count);
+            last = start..end;
+        }
+        self.count = count;
+        Ok(Some(Arc::new(out.finish())))
+    }
+
+    fn supports_ordered_batch(&self, input: &ArrayRef) -> bool {
+        self.count.checked_add(input.len() as i64).is_some()
+    }
+
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![ScalarValue::Int64(Some(self.count))])
     }
@@ -571,6 +621,10 @@ impl CountGroupsAccumulator {
 }
 
 impl GroupsAccumulator for CountGroupsAccumulator {
+    fn supports_ordered_batch(&self, _input: &ArrayRef) -> bool {
+        true
+    }
+
     fn update_batch(
         &mut self,
         values: &[ArrayRef],

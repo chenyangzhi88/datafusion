@@ -423,6 +423,62 @@ macro_rules! min_max {
     }};
 }
 
+// Each ROWS prefix adds exactly one value. Use the same total ordering
+// as typed_min_max_float, including both signs of zero and NaN payloads.
+macro_rules! extremum_batches {
+    ($op:ident) => {
+        fn supports_ordered_batch(&self, input: &ArrayRef) -> bool {
+            // This state is the ordinary (non-sliding) native extremum.
+            // Keep NaN payloads and ordering on the singleton path.
+            input.data_type() == &self.$op.data_type() && match input.data_type() {
+                DataType::Float64 => input.as_any().downcast_ref::<Float64Array>()
+                    .is_some_and(|a| a.iter().flatten().all(|x| !x.is_nan())),
+                DataType::Float32 => input.as_any().downcast_ref::<Float32Array>()
+                    .is_some_and(|a| a.iter().flatten().all(|x| !x.is_nan())),
+                DataType::Decimal128(..) | DataType::Decimal256(..)
+                | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)
+                | DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
+                ty => ty.is_integer(),
+            }
+        }
+
+        fn try_rolling_frames(
+            &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+            frames: Option<datafusion_expr_common::accumulator::RollingFrames<'_>>, last: std::ops::Range<usize>,
+        ) -> Result<Option<ArrayRef>> {
+            use arrow::array::Array;
+            if frames.is_some() || last.end != rows.start
+                || rows.is_empty() || rows.end > input.len()
+            {
+                return Ok(None);
+            }
+            macro_rules! run {
+                ($array:ty, $builder:ty, $value:ident) => {{
+                    let (ScalarValue::$value(best), Some(array)) =
+                        (&mut self.$op, input.as_any().downcast_ref::<$array>())
+                    else { return Ok(None) };
+                    let mut out = <$builder>::with_capacity(rows.len());
+                    for i in rows {
+                        if array.is_valid(i) {
+                            let x = array.value(i);
+                            if best.is_none_or(|v| v.total_cmp(&x) == choose_min_max!($op)) {
+                                *best = Some(x);
+                            }
+                        }
+                        out.append_option(*best);
+                    }
+                    Ok(Some(std::sync::Arc::new(out.finish())))
+                }};
+            }
+            match input.data_type() {
+                DataType::Float32 => run!(Float32Array, arrow::array::Float32Builder, Float32),
+                DataType::Float64 => run!(Float64Array, arrow::array::Float64Builder, Float64),
+                _ => Ok(None),
+            }
+        }
+    };
+}
+
 /// An accumulator to compute the maximum value
 #[derive(Debug, Clone)]
 pub struct MaxAccumulator {
@@ -439,6 +495,8 @@ impl MaxAccumulator {
 }
 
 impl Accumulator for MaxAccumulator {
+    extremum_batches!(max);
+
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = &values[0];
         let delta = &max_batch(values)?;
@@ -480,6 +538,8 @@ impl MinAccumulator {
 }
 
 impl Accumulator for MinAccumulator {
+    extremum_batches!(min);
+
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?])
     }

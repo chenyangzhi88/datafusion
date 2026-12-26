@@ -831,7 +831,9 @@ fn col_stats_union(
     left
 }
 
-fn stats_union(mut left: Statistics, right: Statistics) -> Statistics {
+/// Merge two UNION ALL inputs, including their column bounds. Distinct
+/// counts cannot be added because the input domains may overlap.
+pub fn stats_union(mut left: Statistics, right: Statistics) -> Statistics {
     let Statistics {
         num_rows: right_num_rows,
         total_byte_size: right_total_bytes,

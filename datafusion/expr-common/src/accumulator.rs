@@ -20,6 +20,95 @@
 use arrow::array::ArrayRef;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use std::fmt::Debug;
+use std::ops::Range;
+
+/// One batch of sliding frames. Fixed ROWS needs only two displacements.
+/// Explicit RANGE edges are checked once before any accumulator is touched.
+#[derive(Clone, Copy)]
+pub struct RollingFrames<'a> {
+    start: usize,
+    end: usize,
+    limit: usize,
+    bounds: FrameBounds<'a>,
+    checkpoint: Option<&'a dyn Fn() -> Result<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum FrameBounds<'a> {
+    Rows(isize, isize),
+    Ranges(&'a [Range<usize>]),
+}
+
+impl<'a> RollingFrames<'a> {
+    /// Offsets from the current row, inclusive at both ends.
+    pub fn fixed(rows: Range<usize>, limit: usize, left: isize, right: isize) -> Option<Self> {
+        (!rows.is_empty() && rows.end <= limit && left <= right).then_some(Self {
+            start: rows.start, end: rows.end, limit,
+            bounds: FrameBounds::Rows(left, right), checkpoint: None,
+        })
+    }
+
+    /// Half-open ranges, ordered by both endpoints. Reject before slicing.
+    pub fn ranges(rows: Range<usize>, limit: usize, frames: &'a [Range<usize>]) -> Option<Self> {
+        if rows.is_empty() || rows.end > limit || frames.len() != rows.len() {
+            return None;
+        }
+        let mut previous = 0..0;
+        for frame in frames {
+            if frame.start > frame.end || frame.end > limit
+                || frame.start < previous.start || frame.end < previous.end
+            {
+                return None;
+            }
+            previous = frame.clone();
+        }
+        Some(Self {
+            start: rows.start, end: rows.end, limit,
+            bounds: FrameBounds::Ranges(frames), checkpoint: None,
+        })
+    }
+
+    /// Validate the caller's array, output interval and carried state.
+    pub fn fits(&self, limit: usize, rows: &Range<usize>, last: &Range<usize>) -> bool {
+        let first = self.at(0);
+        self.limit == limit && self.start == rows.start && self.end == rows.end
+            && last.start <= last.end && last.start <= first.start && last.end <= first.end
+    }
+
+    /// Number of result rows.
+    pub fn len(&self) -> usize { self.end - self.start }
+
+    /// Constructors reject empty batches.
+    pub fn is_empty(&self) -> bool { self.start == self.end }
+
+    /// Frame at a zero-based result offset.
+    #[inline]
+    pub fn at(&self, offset: usize) -> Range<usize> {
+        match self.bounds {
+            FrameBounds::Rows(left, right) => {
+                let row = self.start + offset;
+                row.saturating_add_signed(left).min(self.limit)
+                    ..(row + 1).saturating_add_signed(right).min(self.limit)
+            }
+            FrameBounds::Ranges(frames) => frames[offset].clone(),
+        }
+    }
+
+    /// Attach the invoking query's cancellation check for the duration of this call.
+    pub fn with_checkpoint<'b>(self, check: &'b dyn Fn() -> Result<()>) -> RollingFrames<'b>
+    where 'a: 'b {
+        RollingFrames { checkpoint: Some(check), ..self }
+    }
+
+    /// Keep long reductions interruptible without dividing the output into pieces.
+    #[inline]
+    pub fn check(&self, position: usize) -> Result<()> {
+        if position & 1023 == 0 && let Some(check) = self.checkpoint {
+            check()?;
+        }
+        Ok(())
+    }
+}
 
 /// Tracks an aggregate function's state.
 ///
@@ -49,6 +138,30 @@ use std::fmt::Debug;
 /// [`merge_batch`]: Self::merge_batch
 /// [window function]: https://en.wikipedia.org/wiki/Window_function_(SQL)
 pub trait Accumulator: Send + Sync + Debug {
+    /// Check cancellation while finding frame boundaries.
+    fn rolling_checkpoint(&self) -> Result<()> { Ok(()) }
+
+    /// Optional unfiltered window evaluation. Supply one monotone half-open
+    /// frame per output row, or None for the implicit unbounded prefix
+    /// ending at each row (which carries its state across input pruning).
+    /// Enter before retracting, or rebuild each frame if inverse updates are unsafe.
+    /// Rows and the carried frame are half-open in the same rebased input.
+    /// None leaves all state unchanged. Some commits the final frame.
+    fn try_rolling_frames(
+        &mut self, _input: &ArrayRef, _rows: Range<usize>,
+        _frames: Option<RollingFrames<'_>>, _last: Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
+    /// Read-only preflight for one unfiltered argument in original row order.
+    /// True guarantees the same transitions (including NULLs) as singleton
+    /// updates, without value errors or diagnostics. Resource failures still
+    /// abort execution. No accumulator is updated until all accept.
+    fn supports_ordered_batch(&self, _input: &ArrayRef) -> bool {
+        false
+    }
+
     /// Updates the accumulator's state from its input.
     ///
     /// `values` contains the arguments to this aggregate function.

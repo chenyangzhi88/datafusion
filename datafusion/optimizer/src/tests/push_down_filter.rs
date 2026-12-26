@@ -3094,3 +3094,29 @@ fn default_extension_predicate_permission_preserves_previous_zero_column_pushdow
     Ok(())
 }
 }
+
+#[test]
+fn disjunctions_from_on_and_where_reuse_the_correct_side() -> Result<()> {
+    let pair = |n| col("test.b").gt(lit(n)).and(col("test2.c").lt(lit(n)));
+    let on = pair(1u32).or(pair(2));
+    let parent = pair(3).or(pair(4));
+    let plan = LogicalPlanBuilder::from(test_table_scan()?)
+        .join(
+            test_table_scan_with_name("test2")?,
+            JoinType::Inner,
+            (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+            Some(on.clone()),
+        )?
+        .filter(parent.clone())?
+        .build()?;
+    let output = PushDownFilter::new().rewrite(plan, &OptimizerContext::new())?.data;
+    let LogicalPlan::Join(join) = output else { panic!("expected inner join") };
+    assert_eq!(join.filter, Some(parent.and(on)));
+    let LogicalPlan::Filter(left) = join.left.as_ref() else { panic!("missing left guard") };
+    let LogicalPlan::Filter(right) = join.right.as_ref() else { panic!("missing right guard") };
+    let l = |n: u32| col("test.b").gt(lit(n));
+    let r = |n: u32| col("test2.c").lt(lit(n));
+    assert_eq!(left.predicate, l(3).or(l(4)).and(l(1).or(l(2))));
+    assert_eq!(right.predicate, r(3).or(r(4)).and(r(1).or(r(2))));
+    Ok(())
+}

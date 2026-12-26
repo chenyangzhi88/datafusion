@@ -22,7 +22,7 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
 use crate::{WindowFrame, WindowFrameBound, WindowFrameUnits};
 
 use arrow::{
-    array::ArrayRef,
+    array::{Array, ArrayRef, ArrowNativeTypeOp, PrimitiveArray},
     compute::{SortOptions, concat, concat_batches},
     datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
@@ -207,7 +207,7 @@ impl WindowFrameContext {
                 );
             }
             WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => {
-                std::cmp::min(idx + n as usize, length)
+                idx.saturating_add(n as usize).min(length)
             }
             // ERRONEOUS FRAMES
             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
@@ -232,7 +232,7 @@ impl WindowFrameContext {
             // UNBOUNDED FOLLOWING
             WindowFrameBound::Following(ScalarValue::UInt64(None)) => length,
             WindowFrameBound::Following(ScalarValue::UInt64(Some(n))) => {
-                std::cmp::min(idx + n as usize + 1, length)
+                (idx + 1).saturating_add(n as usize).min(length)
             }
             // ERRONEOUS FRAMES
             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
@@ -241,6 +241,65 @@ impl WindowFrameContext {
         };
         Ok(Range { start, end })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COPIED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn append_primitive<T: arrow::datatypes::ArrowPrimitiveType>(
+    head: ArrayRef,
+    tail: &PrimitiveArray<T>,
+    admit: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<ArrayRef> {
+    use arrow::array::{PrimitiveArray, PrimitiveBuilder};
+    let Some(array) = head.as_any().downcast_ref::<PrimitiveArray<T>>() else {
+        return Ok(concat(&[head.as_ref(), tail])?);
+    };
+    let old = array.clone();
+    drop(head);
+    let size = old.len() + tail.len();
+    let copy = |out: &mut PrimitiveBuilder<T>, values: &PrimitiveArray<T>| {
+        if values.null_count() == 0 {
+            out.append_slice(values.values());
+        } else {
+            out.extend(values.iter());
+        }
+    };
+    // Never let append trigger an implicit reallocation. When either
+    // allocation cannot grow in place, admit both old and new storage.
+    let width = size_of::<T::Native>();
+    let values = old.values().inner();
+    let reuse = values.ptr_offset() == 0 && values.capacity() / width >= size
+        && match old.nulls() {
+            Some(bits) => bits.offset() == 0 && bits.inner().inner().ptr_offset() == 0
+                && bits.inner().inner().capacity() >= size.div_ceil(8),
+            None => tail.null_count() == 0,
+        };
+    let mut builder = match if reuse { old.into_builder() } else { Err(old) } {
+        Ok(builder) => builder,
+        Err(old) => {
+            let capacity = if tail.is_empty() { size } else { size.max(old.len().saturating_mul(2)) };
+            let data = capacity.checked_mul(width).and_then(|n| n.checked_next_multiple_of(64))
+                .ok_or_else(|| internal_datafusion_err!("Sliding column size overflow"))?;
+            let validity = if old.null_count() + tail.null_count() == 0 {
+                0
+            } else {
+                capacity.div_ceil(8).next_multiple_of(64)
+            };
+            admit(data.saturating_add(validity).saturating_add(size_of::<PrimitiveArray<T>>()))?;
+            #[cfg(test)]
+            COPIED_ROWS.with(|n| n.set(n.get() + old.len()));
+            let mut out = PrimitiveBuilder::<T>::with_capacity(capacity);
+            copy(&mut out, &old);
+            out
+        }
+    };
+    #[cfg(test)]
+    COPIED_ROWS.with(|n| n.set(n.get() + tail.len()));
+    copy(&mut builder, tail);
+    Ok(Arc::new(builder.finish().with_data_type(tail.data_type().clone())))
 }
 
 /// State for each unique partition determined according to PARTITION BY column(s)
@@ -278,16 +337,189 @@ impl PartitionBatchState {
         }
     }
 
+    /// Reuse exclusive buffers, never mutating shared or sliced data.
     pub fn extend(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.record_batch =
-            concat_batches(&self.record_batch.schema(), [&self.record_batch, batch])?;
+        self.extend_reserved(batch, |_| Ok(()))
+    }
+
+    /// Charge a replacement buffer before allocating it. The caller settles
+    /// the reservation to retained capacities after the old batch is dropped.
+    pub fn extend_reserved(
+        &mut self, batch: &RecordBatch, mut admit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let buffer = &mut self.record_batch;
+        let schema = buffer.schema();
+        if buffer.num_columns() == 0 || buffer.num_columns() != batch.num_columns()
+            || !buffer.columns().iter().zip(batch.columns()).all(|(a, b)|
+                a.data_type() == b.data_type() && a.data_type().is_primitive())
+        {
+            *buffer = concat_batches(&schema, [&*buffer, batch])?;
+            return Ok(());
+        }
+        let old = std::mem::replace(buffer, RecordBatch::new_empty(schema.clone()));
+        let columns = old.columns().to_vec();
+        drop(old);
+        let columns = columns.into_iter().zip(batch.columns()).map(|(head, tail)| {
+            arrow::downcast_primitive_array! {
+                tail => append_primitive(head, tail, &mut admit),
+                _ => Ok(concat(&[head.as_ref(), tail.as_ref()])?),
+            }
+        }).collect::<Result<Vec<_>>>()?;
+        *buffer = RecordBatch::try_new(schema, columns)?;
         Ok(())
+    }
+
+    /// A sliding frame with direct column inputs may keep a dead prefix
+    /// until it pays for copying the surviving suffix when compacted.
+    pub fn compact_prefix(
+        &mut self, count: usize, admit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<usize> {
+        let len = self.record_batch.num_rows();
+        if count == 0 || count > len || count < len - count {
+            return Ok(0);
+        }
+        // A slice alone retains the full allocation. Copy only when the
+        // removed prefix pays for the suffix and release the old buffers now.
+        let empty = RecordBatch::new_empty(self.record_batch.schema());
+        if count == len {
+            self.record_batch = empty;
+        } else {
+            self.record_batch = self.record_batch.slice(count, len - count);
+            self.extend_reserved(&empty, admit)?;
+        }
+        Ok(count)
     }
 
     pub fn set_most_recent_row(&mut self, batch: RecordBatch) {
         // It is enough for the batch to contain only a single row (the rest
         // are not necessary).
         self.most_recent_row = Some(batch);
+    }
+}
+
+// The two cursors differ only in whether a peer belongs before the
+// boundary. Use Arrow's native total order (including signed zero and NaN).
+fn advance_edge<T: arrow::datatypes::ArrowPrimitiveType, const LEFT: bool>(
+    array: &PrimitiveArray<T>, sort: &SortOptions, row: usize, search: Range<usize>,
+    shift: impl FnOnce(T::Native) -> Option<T::Native>,
+) -> Option<usize>
+where T::Native: ArrowNativeTypeOp {
+    let nulls = array.nulls().filter(|n| n.null_count() != 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
+    let target_null = is_null(row);
+    let mut target = array.value(row);
+    if !target_null {
+        target = shift(target)?;
+    }
+    let mut i = search.start;
+    while i < search.end {
+        let before = match (is_null(i), target_null) {
+            (true, true) => !LEFT,
+            (true, false) => sort.nulls_first,
+            (false, true) => !sort.nulls_first,
+            (false, false) => {
+                let cmp = array.value(i).compare(target);
+                let cmp = if sort.descending { cmp.reverse() } else { cmp };
+                if LEFT { cmp.is_lt() } else { cmp.is_le() }
+            }
+        };
+        if !before { break; }
+        i += 1;
+    }
+    Some(i)
+}
+
+// Calendar months, time zones, fractional ticks and arithmetic outside
+// the representable domain must go through the original Arrow operation.
+fn fixed_interval(delta: &ScalarValue, nanos_per_tick: i128) -> Option<i64> {
+    let nanos = match delta {
+        ScalarValue::IntervalDayTime(Some(v)) =>
+            i128::from(v.days) * 86_400_000_000_000 + i128::from(v.milliseconds) * 1_000_000,
+        ScalarValue::IntervalMonthDayNano(Some(v)) if v.months == 0 =>
+            i128::from(v.days) * 86_400_000_000_000 + i128::from(v.nanoseconds),
+        _ => return None,
+    };
+    if nanos % nanos_per_tick != 0 { return None; }
+    i64::try_from(nanos / nanos_per_tick).ok()
+}
+
+fn native_edge<const LEFT: bool>(
+    column: &ArrayRef, sort: &SortOptions, row: usize, search: Range<usize>,
+    delta: Option<&ScalarValue>, add: bool,
+) -> Option<usize> {
+    use arrow::datatypes::*;
+    macro_rules! edge {
+        ($ty:ty, $shift:expr) => {
+            advance_edge::<$ty, LEFT>(column.as_any().downcast_ref()?, sort, row, search, $shift)
+        };
+    }
+    // Checked failure falls through to shift() below, preserving the
+    // distinction between checked Int64/UInt64 and wrapping arithmetic.
+    macro_rules! number {
+        ($ty:ty, $kind:ident) => {
+            edge!($ty, |base| {
+                let Some(delta) = delta else { return Some(base) };
+                let ScalarValue::$kind(Some(step), ..) = delta else { return None };
+                if !add && delta.is_unsigned() && base < *step {
+                    return Some(Default::default());
+                }
+                let target = if add { base.add_checked(*step) } else { base.sub_checked(*step) }.ok()?;
+                // Let Arrow choose the payload for arithmetic NaNs.
+                target.partial_cmp(&target).map(|_| target)
+            })
+        };
+    }
+    macro_rules! temporal {
+        ($ty:ty, $ticks:expr, $duration:ident) => {
+            edge!($ty, |base| {
+                let Some(delta) = delta else { return Some(base) };
+                let step = match delta {
+                    ScalarValue::$duration(Some(value)) => *value,
+                    _ => fixed_interval(delta, $ticks)?,
+                };
+                let target = if add { base.checked_add(step)? } else { base.checked_sub(step)? };
+                for value in [base, target] {
+                    let sec = (i128::from(value) * $ticks).div_euclid(1_000_000_000);
+                    chrono::DateTime::from_timestamp(i64::try_from(sec).ok()?, 0)?;
+                }
+                Some(target)
+            })
+        };
+    }
+    match column.data_type() {
+        DataType::Int8 => number!(Int8Type, Int8),
+        DataType::Int16 => number!(Int16Type, Int16),
+        DataType::Int32 => number!(Int32Type, Int32),
+        DataType::Int64 => number!(Int64Type, Int64),
+        DataType::UInt8 => number!(UInt8Type, UInt8),
+        DataType::UInt16 => number!(UInt16Type, UInt16),
+        DataType::UInt32 => number!(UInt32Type, UInt32),
+        DataType::UInt64 => number!(UInt64Type, UInt64),
+        DataType::Float32 => number!(Float32Type, Float32),
+        DataType::Float64 => number!(Float64Type, Float64),
+        DataType::Decimal128(_, scale) if delta.is_none_or(|d|
+            matches!(d, ScalarValue::Decimal128(_, _, s) if s == scale)) => number!(Decimal128Type, Decimal128),
+        DataType::Decimal256(_, scale) if delta.is_none_or(|d|
+            matches!(d, ScalarValue::Decimal256(_, _, s) if s == scale)) => number!(Decimal256Type, Decimal256),
+        // Date64 interval arithmetic goes through Arrow's calendar date
+        // conversion, which discards the time of day even for sub-day deltas.
+        DataType::Date32 => edge!(Date32Type, |base| {
+            let Some(delta) = delta else { return Some(base) };
+            let days = i32::try_from(fixed_interval(delta, 86_400_000_000_000)?).ok()?;
+            let target = if add { base.checked_add(days)? } else { base.checked_sub(days)? };
+            Date32Type::to_naive_date_opt(base)?;
+            Date32Type::to_naive_date_opt(target)?;
+            Some(target)
+        }),
+        DataType::Timestamp(TimeUnit::Second, None) =>
+            temporal!(TimestampSecondType, 1_000_000_000_i128, DurationSecond),
+        DataType::Timestamp(TimeUnit::Millisecond, None) =>
+            temporal!(TimestampMillisecondType, 1_000_000_i128, DurationMillisecond),
+        DataType::Timestamp(TimeUnit::Microsecond, None) =>
+            temporal!(TimestampMicrosecondType, 1_000_i128, DurationMicrosecond),
+        DataType::Timestamp(TimeUnit::Nanosecond, None) =>
+            temporal!(TimestampNanosecondType, 1_i128, DurationNanosecond),
+        _ => None,
     }
 }
 
@@ -298,12 +530,14 @@ impl PartitionBatchState {
 #[derive(Debug, Default, Clone)]
 pub struct WindowFrameStateRange {
     sort_options: Vec<SortOptions>,
+    /// Reused only within this partition, never part of the frame cursor.
+    pub ready: Vec<Range<usize>>,
 }
 
 impl WindowFrameStateRange {
     /// Create a new object to store the search state.
     fn new(sort_options: Vec<SortOptions>) -> Self {
-        Self { sort_options }
+        Self { sort_options, ready: Vec::new() }
     }
 
     /// This function calculates beginning/ending indices for the frame of the current row.
@@ -395,55 +629,54 @@ impl WindowFrameStateRange {
         delta: Option<&ScalarValue>,
         length: usize,
     ) -> Result<usize> {
-        let current_row_values = get_row_at_idx(range_columns, idx)?;
-        let end_range = if let Some(delta) = delta {
-            let is_descending: bool = self
-                .sort_options
-                .first()
-                .ok_or_else(|| {
-                    internal_datafusion_err!(
-                        "Sort options unexpectedly absent in a window frame"
-                    )
-                })?
-                .descending;
-
-            current_row_values
-                .iter()
-                .map(|value| {
-                    if value.is_null() {
-                        return Ok(value.clone());
-                    }
-                    if SEARCH_SIDE == is_descending {
-                        if matches!(value, ScalarValue::Int64(_) | ScalarValue::UInt64(_)) {
-                            value.add_checked(delta)
-                        } else {
-                            // TODO: Handle positive overflows.
-                            value.add(delta)
-                        }
-                    } else if value.is_unsigned() && value < delta {
-                        // NOTE: This gets a polymorphic zero without having long coercion code for ScalarValue.
-                        //       If we decide to implement a "default" construction mechanism for ScalarValue,
-                        //       change the following statement to use that.
-                        value.sub(value)
-                    } else if matches!(value, ScalarValue::Int64(_) | ScalarValue::UInt64(_)) {
-                        value.sub_checked(delta)
-                    } else {
-                        // TODO: Handle negative overflows.
-                        value.sub(delta)
-                    }
-                })
-                .collect::<Result<Vec<ScalarValue>>>()?
-        } else {
-            current_row_values
+        let search_start = if SIDE { last_range.start } else { last_range.end };
+        if let ([column], [sort]) = (range_columns, self.sort_options.as_slice())
+            && idx < length && length <= column.len()
+            && let Some(edge) = native_edge::<SIDE>(
+                column, sort, idx, search_start..length, delta, SEARCH_SIDE == sort.descending,
+            )
+        {
+            return Ok(edge);
+        }
+        let shift = |value: &ScalarValue| -> Result<ScalarValue> {
+            let Some(delta) = delta else { return Ok(value.clone()) };
+            let sort = self.sort_options.first().ok_or_else(|| {
+                internal_datafusion_err!("Sort options unexpectedly absent in a window frame")
+            })?;
+            if value.is_null() {
+                return Ok(value.clone());
+            }
+            let checked = matches!(value, ScalarValue::Int64(_) | ScalarValue::UInt64(_));
+            if SEARCH_SIDE == sort.descending {
+                if checked { value.add_checked(delta) } else { value.add(delta) }
+            } else if value.is_unsigned() && value < delta {
+                value.sub(value)
+            } else if checked {
+                value.sub_checked(delta)
+            } else {
+                value.sub(delta)
+            }
         };
-        let search_start = if SIDE {
-            last_range.start
-        } else {
-            last_range.end
-        };
-        let compare_fn = |current: &[ScalarValue], target: &[ScalarValue]| {
+        let compare_fn = |current: &[ScalarValue], target: &[ScalarValue]| -> Result<bool> {
             let cmp = compare_rows(current, target, &self.sort_options)?;
             Ok(if SIDE { cmp.is_lt() } else { cmp.is_le() })
+        };
+        // Each edge advances independently from the previous half-open
+        // frame. Keep single-key comparisons on the stack, including
+        // decimal and calendar arithmetic with an INTERVAL offset.
+        if let [column] = range_columns {
+            let target = [shift(&ScalarValue::try_from_array(column, idx)?)?];
+            let mut i = search_start;
+            while i < length && compare_fn(&[ScalarValue::try_from_array(column, i)?], &target)? {
+                i += 1;
+            }
+            return Ok(i);
+        }
+        let row = get_row_at_idx(range_columns, idx)?;
+        let end_range = if delta.is_some() {
+            row.iter().map(shift).collect::<Result<Vec<_>>>()?
+        } else {
+            row
         };
         search_in_slice(range_columns, &end_range, compare_fn, search_start, length)
     }

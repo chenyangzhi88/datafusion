@@ -513,6 +513,19 @@ pub struct AvgAccumulator {
 }
 
 impl Accumulator for AvgAccumulator {
+    fn try_rolling_frames(
+        &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+        frames: Option<datafusion_expr::RollingFrames<'_>>, last: std::ops::Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        let Some(frames) = frames.filter(|f| f.fits(input.len(), &rows, &last)) else {
+            return Ok(None);
+        };
+        crate::sum::sliding_sum_frames::<Float64Type>(
+            input, frames, last, (&mut self.sum, &mut self.count), DataType::Float64,
+            |sum, count| Ok(sum.map(|v| v / count as f64)),
+        )
+    }
+
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
         self.count += (values.len() - values.null_count()) as u64;
@@ -554,6 +567,10 @@ impl Accumulator for AvgAccumulator {
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
         self.count -= (values.len() - values.null_count()) as u64;
+        if self.count == 0 {
+            self.sum = None;
+            return Ok(());
+        }
         if let Some(x) = sum(values) {
             self.sum = Some(self.sum.unwrap() - x);
         }
@@ -576,7 +593,33 @@ struct DecimalAvgAccumulator<T: DecimalType + ArrowNumericType + Debug> {
     target_scale: i8,
 }
 
+impl<T: DecimalType + ArrowNumericType + Debug> DecimalAvgAccumulator<T> {
+    fn average(
+        sum: Option<T::Native>, count: u64, scale: i8, precision: u8, target: i8,
+    ) -> Result<Option<T::Native>> {
+        sum.map(|v| {
+            DecimalAverager::<T>::try_new(scale, precision, target)?
+                .avg(v, T::Native::from_usize(count as usize).unwrap())
+        }).transpose()
+    }
+}
+
 impl<T: DecimalType + ArrowNumericType + Debug> Accumulator for DecimalAvgAccumulator<T> {
+    fn try_rolling_frames(
+        &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+        frames: Option<datafusion_expr::RollingFrames<'_>>, last: std::ops::Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        let Some(frames) = frames.filter(|f| f.fits(input.len(), &rows, &last)) else {
+            return Ok(None);
+        };
+        let (scale, precision, target) = (self.sum_scale, self.target_precision, self.target_scale);
+        crate::sum::sliding_sum_frames::<T>(
+            input, frames, last, (&mut self.sum, &mut self.count),
+            T::TYPE_CONSTRUCTOR(precision, target),
+            |sum, count| Self::average(sum, count, scale, precision, target),
+        )
+    }
+
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<T>();
         self.count += (values.len() - values.null_count()) as u64;
@@ -589,18 +632,7 @@ impl<T: DecimalType + ArrowNumericType + Debug> Accumulator for DecimalAvgAccumu
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let v = self
-            .sum
-            .map(|v| {
-                DecimalAverager::<T>::try_new(
-                    self.sum_scale,
-                    self.target_precision,
-                    self.target_scale,
-                )?
-                .avg(v, T::Native::from_usize(self.count as usize).unwrap())
-            })
-            .transpose()?;
-
+        let v = Self::average(self.sum, self.count, self.sum_scale, self.target_precision, self.target_scale)?;
         ScalarValue::new_primitive::<T>(
             v,
             &T::TYPE_CONSTRUCTOR(self.target_precision, self.target_scale),
@@ -635,6 +667,10 @@ impl<T: DecimalType + ArrowNumericType + Debug> Accumulator for DecimalAvgAccumu
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<T>();
         self.count -= (values.len() - values.null_count()) as u64;
+        if self.count == 0 {
+            self.sum = None;
+            return Ok(());
+        }
         if let Some(x) = sum(values) {
             self.sum = Some(self.sum.unwrap().sub_wrapping(x));
         }
@@ -726,6 +762,10 @@ impl Accumulator for DurationAvgAccumulator {
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let array = &values[0];
         self.count -= (array.len() - array.null_count()) as u64;
+        if self.count == 0 {
+            self.sum = None;
+            return Ok(());
+        }
 
         let sum_value = match self.time_unit {
             TimeUnit::Second => sum(array.as_primitive::<DurationSecondType>()),

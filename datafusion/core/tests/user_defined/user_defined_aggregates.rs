@@ -51,8 +51,7 @@ use datafusion::{
     prelude::SessionContext,
     scalar::ScalarValue,
 };
-use datafusion_common::{assert_contains, exec_datafusion_err};
-use datafusion_common::{cast::as_primitive_array, exec_err};
+use datafusion_common::{cast::as_primitive_array, exec_datafusion_err, exec_err};
 
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::{
@@ -129,13 +128,10 @@ async fn test_udaf_as_window() {
     assert!(!test_state.retract_batch());
 }
 
-/// User defined aggregate used as a window function with a window frame
-#[tokio::test]
-async fn test_udaf_as_window_with_frame() {
-    let TestContext { ctx, test_state } = TestContext::new();
+async fn assert_time_sum_frame(ctx: &SessionContext) {
     let sql = "SELECT time_sum(time) OVER(ORDER BY time ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) as time_sum from t";
 
-    let actual = execute(&ctx, sql).await.unwrap();
+    let actual = execute(ctx, sql).await.unwrap();
 
     insta::assert_snapshot!(batches_to_string(&actual), @r"
     +----------------------------+
@@ -148,26 +144,25 @@ async fn test_udaf_as_window_with_frame() {
     | 1970-01-01T00:00:00.000010 |
     +----------------------------+
     ");
+}
 
-    // user defined aggregates with window frame should be calling retract batch
+/// User defined aggregate used as a window function with a window frame
+#[tokio::test]
+async fn test_udaf_as_window_with_frame() {
+    let TestContext { ctx, test_state } = TestContext::new();
+    assert_time_sum_frame(&ctx).await;
     assert!(test_state.update_batch());
     assert!(test_state.retract_batch());
 }
 
-/// Ensure that User defined aggregate used as a window function with a window
-/// frame, but that does not implement retract_batch, returns an error
+/// Without retraction, recomputing the sliding frame must give the same values.
 #[tokio::test]
 async fn test_udaf_as_window_with_frame_without_retract_batch() {
     let test_state = Arc::new(TestState::new().with_error_on_retract_batch());
-
-    let TestContext { ctx, test_state: _ } = TestContext::new_with_test_state(test_state);
-    let sql = "SELECT time_sum(time) OVER(ORDER BY time ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) as time_sum from t";
-    // Note if this query ever does start working
-    let err = execute(&ctx, sql).await.unwrap_err();
-    assert_contains!(
-        err.to_string(),
-        "This feature is not implemented: Aggregate can not be used as a sliding accumulator because `retract_batch` is not implemented: time_sum(t.time) ORDER BY [t.time ASC NULLS LAST] ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"
-    );
+    let TestContext { ctx, test_state } = TestContext::new_with_test_state(test_state);
+    assert_time_sum_frame(&ctx).await;
+    assert!(test_state.update_batch());
+    assert!(!test_state.retract_batch());
 }
 
 /// Basic query for with a udaf returning a structure

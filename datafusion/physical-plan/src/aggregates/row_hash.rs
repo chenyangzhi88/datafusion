@@ -32,6 +32,7 @@ use crate::aggregates::{
 use crate::metrics::{BaselineMetrics, MetricBuilder, RecordOutput};
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
+use crate::spill::task::SpillTask;
 use crate::{PhysicalExpr, aggregates, metrics};
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
@@ -60,9 +61,11 @@ use futures::ready;
 use futures::stream::{Stream, StreamExt};
 use log::debug;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 /// This object tracks the aggregation phase (input/output)
 pub(crate) enum ExecutionState {
+    /// Resume reading, or start the final merge if input_done was set.
+    Spilling(SpillTask<SortedSpillFile>, usize),
     ReadingInput,
     /// When producing output, the remaining rows to output are stored
     /// here and are sliced off as needed in batch_size chunks
@@ -378,6 +381,8 @@ pub(crate) struct GroupedHashAggregateStreamInner {
     ordered_filters: Option<Vec<Option<AsyncFuncExpr>>>,
     ordered_input_evaluator: Option<super::OrderedAggregateInputEvaluator>,
     ordered_batch: Option<RecordBatch>,
+    // Count input rows, not the (usually much smaller) number of output groups.
+    ordered_rows: Option<(metrics::Count, metrics::Count)>,
     options: Arc<ConfigOptions>,
 
     /// Optional filter expression to evaluate, one for each for
@@ -699,6 +704,10 @@ impl GroupedHashAggregateStreamInner {
             ordered_filters,
             ordered_input_evaluator: agg.ordered_input_evaluator,
             ordered_batch: None,
+            ordered_rows: agg.requires_ordered_input().then(|| (
+                MetricBuilder::new(&agg.metrics).counter("batched_input_rows", partition),
+                MetricBuilder::new(&agg.metrics).counter("replayed_input_rows", partition),
+            )),
             options: Arc::clone(context.session_config().options()),
             filter_expressions,
             group_by: agg_group_by,
@@ -838,6 +847,7 @@ impl Stream for GroupedHashAggregateStreamInner {
 
         loop {
             match &self.exec_state {
+                ExecutionState::Spilling(..) => ready!(self.poll_spill(cx))?,
                 ExecutionState::ReadingInput => 'reading_input: {
                     match ready!(self.input.poll_next_unpin(cx)) {
                         // New batch to aggregate
@@ -941,6 +951,12 @@ impl Stream for GroupedHashAggregateStreamInner {
                         (ExecutionState::ProducingOutput(remaining), output)
                     };
 
+                    if matches!(self.exec_state, ExecutionState::SkippingAggregation) {
+                        // Only the last slice releases the stream's share of the
+                        // output buffers. Earlier slices still have a retained tail.
+                        let base = self.reservation_size(0)?;
+                        self.reservation.try_resize(base.min(self.reservation.size()))?;
+                    }
                     if let Some(reduction_factor) = self.reduction_factor.as_ref() {
                         reduction_factor.add_part(output_batch.num_rows());
                     }
@@ -979,6 +995,20 @@ impl RecordBatchStream for GroupedHashAggregateStreamInner {
     }
 }
 
+// A Field presenter can survive planning. Only its selected implementation
+// can certify the single input as unchanged. Evaluate the original group
+// expression below so its Field and the grouping schema remain intact.
+fn ordered_group_column(mut expr: &dyn PhysicalExpr) -> bool {
+    while let Some(call) = expr.as_any().downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>() {
+        let [input] = call.args() else { return false };
+        if call.fun().inner().execution_role(1) != datafusion_expr::ScalarExecutionRole::ValuePassthrough {
+            return false;
+        }
+        expr = input.as_ref();
+    }
+    expr.as_any().is::<Column>()
+}
+
 impl GroupedHashAggregateStreamInner {
     /// Perform group-by aggregation for the given [`RecordBatch`].
     fn finish_input_batch(&mut self, input_rows: usize) -> Result<()> {
@@ -1013,10 +1043,82 @@ impl GroupedHashAggregateStreamInner {
         let asynchronous = self.ordered_arguments.as_ref().ok_or_else(|| {
             datafusion_common::internal_datafusion_err!("ordered aggregate lost selected inputs")
         })?;
-        for row in 0..batch.num_rows() {
-            let row = batch.slice(row, 1);
+        let columns = super::no_grouping::ordered_columns(
+            batch, &self.aggregate_arguments, &self.filter_expressions,
+            &self.options, &self.reservation, self.ordered_input_evaluator,
+        ).await?;
+        // A direct key needs no trial. For a computed key use the same
+        // effect-free, all-or-nothing column probe as for arguments. Never
+        // call the evaluator on a single row here (that is a real request).
+        // Grouping sets still interleave their groups in row order.
+        let key_memory = self.reservation.new_empty();
+        let mut keys = Vec::new();
+        let simple = batch.num_rows() > 1 && self.group_by.is_single()
+            && self.group_by.null_expr().is_empty()
+            && matches!(self.group_by.groups(), [mask] if mask.len() == self.group_by.expr().len()
+                && !mask.iter().any(|v| *v));
+        if simple {
+            let len = self.group_by.expr().len();
+            key_memory.try_grow(len.saturating_mul(
+                size_of::<Option<ArrayRef>>() + size_of::<ArrayRef>(),
+            ))?;
+            keys.reserve_exact(len);
+            for (expr, _) in self.group_by.expr() {
+                let key = if ordered_group_column(expr.as_ref()) {
+                    Some(expr.evaluate(batch)?.into_array_of_size(batch.num_rows())?)
+                } else if let Some(probe) = self.ordered_input_evaluator
+                    && expr.as_any().is::<datafusion_physical_expr::ScalarFunctionExpr>()
+                    && !expr.is_volatile_node()
+                {
+                    probe(expr, batch, &self.options).await?
+                } else {
+                    None
+                };
+                if key.as_ref().is_some_and(|array| array.len() != batch.num_rows()) {
+                    return internal_err!("ordered group key changed batch length");
+                }
+                keys.push(key);
+            }
+        }
+        if let Some((arrays, _)) = &columns
+            && simple && keys.iter().all(Option::is_some)
+            && arrays.len() == self.accumulators.len()
+            && self.accumulators.iter().zip(arrays).all(|(acc, column)| {
+                column.as_ref().is_some_and(|input| acc.supports_ordered_batch(input))
+            })
+        {
+            let group = keys.into_iter().flatten().collect::<Vec<_>>();
+            let previous = self.group_values.len();
+            self.group_values.intern(&group, &mut self.current_group_indices)?;
+            let total = self.group_values.len();
+            let indices = &self.current_group_indices;
+            if total > previous {
+                self.group_ordering.new_groups(&group, indices, total)?;
+            }
+            for (acc, input) in self.accumulators.iter_mut().zip(arrays.iter().flatten()) {
+                acc.update_batch(std::slice::from_ref(input), indices, None, total)?;
+            }
+            if let Some((vector, _)) = &self.ordered_rows {
+                vector.add(batch.num_rows());
+            }
+            return Ok(());
+        }
+        for offset in 0..batch.num_rows() {
+            let row = batch.slice(offset, 1);
             let scratch = self.reservation.new_empty();
-            let groups = evaluate_group_by(&self.group_by, &row, Some(&scratch))?;
+            let groups = if simple {
+                // Reuse every clean key even if a sibling or a transition
+                // needs replay. Intern only the current row before its getters.
+                let group = self.group_by.expr().iter().zip(&keys)
+                    .map(|((expr, _), key)| match key {
+                        Some(key) => Ok(key.slice(offset, 1)),
+                        None => expr.evaluate(&row)?.into_array_of_size(1),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                vec![group]
+            } else {
+                evaluate_group_by(&self.group_by, &row, Some(&scratch))?
+            };
             scratch.try_grow(
                 std::alloc::Layout::array::<usize>(groups.len())
                     .map_err(|_| {
@@ -1045,13 +1147,14 @@ impl GroupedHashAggregateStreamInner {
             // groups, before the next aggregate or row. Grouping sets use
             // this same requested tuple, as on the ordinary batch path;
             // they are not additional getter occurrences.
-            for ((((accumulator, arguments), asynchronous), filter), asynchronous_filter) in self
+            for (ordinal, ((((accumulator, arguments), asynchronous), filter), asynchronous_filter)) in self
                 .accumulators
                 .iter_mut()
                 .zip(&self.aggregate_arguments)
                 .zip(asynchronous)
                 .zip(self.filter_expressions.iter())
                 .zip(self.ordered_filters.as_ref().expect("same ordered filters"))
+                .enumerate()
             {
                 let argument_scratch = self.reservation.new_empty();
                 if !super::no_grouping::ordered_filter_passes(
@@ -1067,6 +1170,8 @@ impl GroupedHashAggregateStreamInner {
                     continue;
                 }
                 let values = super::no_grouping::request_ordered_arguments(
+                    columns.as_ref().and_then(|(arrays, _)| arrays[ordinal].as_ref()),
+                    offset,
                     arguments,
                     asynchronous,
                     &row,
@@ -1084,6 +1189,9 @@ impl GroupedHashAggregateStreamInner {
                     )?;
                 }
             }
+        }
+        if let Some((_, scalar)) = &self.ordered_rows {
+            scalar.add(batch.num_rows());
         }
         Ok(())
     }
@@ -1204,10 +1312,7 @@ impl GroupedHashAggregateStreamInner {
 
         match self.oom_mode {
             OutOfMemoryMode::Spill if !self.group_values.is_empty() => {
-                self.spill()?;
-                self.clear_shrink(self.batch_size);
-                self.update_memory_reservation()?;
-                Ok(None)
+                self.spill()
             }
             OutOfMemoryMode::EmitEarly if self.group_values.len() > 1 => {
                 let n = if self.group_values.len() >= self.batch_size {
@@ -1241,6 +1346,13 @@ impl GroupedHashAggregateStreamInner {
     }
 
     fn update_memory_reservation(&mut self) -> Result<()> {
+        let size = self.reservation_size(0)?;
+        self.reservation.try_resize(size)?;
+        self.spill_state.peak_mem_used.set_max(size);
+        Ok(())
+    }
+
+    fn reservation_size(&self, retained_output: usize) -> Result<usize> {
         let acc = self.accumulators.iter().map(|x| x.size()).sum::<usize>();
         let groups_and_acc_size = acc
             + self.group_values.size()
@@ -1263,21 +1375,13 @@ impl GroupedHashAggregateStreamInner {
             };
 
         let binding_bytes = self.ordered_binding_bytes()?;
-        let new_size = groups_and_acc_size
+        groups_and_acc_size
             .checked_add(sort_headroom)
             .and_then(|bytes| bytes.checked_add(binding_bytes))
+            .and_then(|bytes| bytes.checked_add(retained_output))
             .ok_or_else(|| {
                 internal_datafusion_err!("ordered aggregate retained layout overflow")
-            })?;
-        let reservation_result = self.reservation.try_resize(new_size);
-
-        if reservation_result.is_ok() {
-            self.spill_state
-                .peak_mem_used
-                .set_max(self.reservation.size());
-        }
-
-        reservation_result
+            })
     }
 
     fn ordered_binding_bytes(&self) -> Result<usize> {
@@ -1308,6 +1412,16 @@ impl GroupedHashAggregateStreamInner {
     /// Create an output RecordBatch with the group keys and
     /// accumulator states/values specified in emit_to
     fn emit(&mut self, emit_to: EmitTo, spilling: bool) -> Result<Option<RecordBatch>> {
+        let batch = self.emit_batch(emit_to, spilling)?;
+        // Ordinary emission may leave the table over budget. Further
+        // emission or spilling can still recover the remaining capacity.
+        if batch.is_some() {
+            let _ = self.update_memory_reservation();
+        }
+        Ok(batch)
+    }
+
+    fn emit_batch(&mut self, emit_to: EmitTo, spilling: bool) -> Result<Option<RecordBatch>> {
         let schema = if spilling {
             Arc::clone(&self.spill_state.spill_schema)
         } else {
@@ -1335,9 +1449,6 @@ impl GroupedHashAggregateStreamInner {
         }
         drop(timer);
 
-        // emit reduces the memory usage. Ignore Err from update_memory_reservation. Even if it is
-        // over the target memory size after emission, we can emit again rather than returning Err.
-        let _ = self.update_memory_reservation();
         let batch = RecordBatch::try_new(schema, output)?;
         debug_assert!(batch.num_rows() > 0);
 
@@ -1347,10 +1458,10 @@ impl GroupedHashAggregateStreamInner {
     /// Emit all intermediate aggregation states, sort them, and store them on disk.
     /// This process helps in reducing memory pressure by allowing the data to be
     /// read back with streaming merge.
-    fn spill(&mut self) -> Result<()> {
+    fn spill(&mut self) -> Result<Option<ExecutionState>> {
         // Emit and sort intermediate aggregation state
         let Some(emit) = self.emit(EmitTo::All, true)? else {
-            return Ok(());
+            return Ok(None);
         };
 
         // Free accumulated state now that data has been emitted into `emit`.
@@ -1359,16 +1470,19 @@ impl GroupedHashAggregateStreamInner {
         self.clear_shrink(0);
         self.update_memory_reservation()?;
 
-        let batch_size_ratio = self.batch_size as f32 / emit.num_rows() as f32;
+        let rows = emit.num_rows();
         let batch_memory = get_record_batch_memory_size(&emit);
-        // The maximum worst case for a sort is 2X the original underlying buffers(regardless of slicing)
-        // First we get the underlying buffers' size, then we get the sliced("actual") size of the batch,
-        // and multiply it by the ratio of batch_size to actual size to get the estimated memory needed for sorting the batch.
-        // If something goes wrong in get_sliced_size()(double counting or something),
-        // we fall back to the worst case.
-        let sort_memory = (batch_memory
-            + (emit.get_sliced_size()? as f32 * batch_size_ratio) as usize)
-            .min(batch_memory * 2);
+        // Take shares view payloads, but retains the full UInt32 permutation.
+        // Multi-key lexsort converts usize indices, single-key sort partitions
+        // u32 indices by validity. Both precede the first output chunk.
+        let chunk = (emit.sort_output_size()? as u128 * self.batch_size.min(rows) as u128)
+            .div_ceil(rows as u128) as usize;
+        let index_workspace = if self.spill_state.spill_expr.len() > 1 {
+            rows * size_of::<usize>()
+        } else {
+            rows * size_of::<u32>()
+        };
+        let sort_memory = batch_memory + rows * size_of::<u32>() + index_workspace.max(chunk);
 
         // If we can't grow even that, we have no choice but to return an error since we can't spill to disk without sorting the data first.
         self.reservation.try_grow(sort_memory).map_err(|err| {
@@ -1377,46 +1491,44 @@ impl GroupedHashAggregateStreamInner {
 
         self.observation_metrics.starts.add(1);
         self.observation_metrics.record_input_rows(emit.num_rows());
-        let sorted_rows = emit.num_rows();
-        let sorted_iter = IncrementalSortIterator::new(
-            emit,
-            self.spill_state.spill_expr.clone(),
-            self.batch_size,
-        );
-        let spillfile = self
-            .spill_state
-            .spill_manager
-            .spill_record_batch_iter_and_return_max_batch_memory(sorted_iter, "HashAggSpill");
-        let spillfile = match spillfile {
-            Ok(file) => {
-                // The original iterator has completed its real sort, not
-                // merely emitted/consumed an SQL output row.
-                self.observation_metrics.successful_rows.add(sorted_rows);
-                self.observation_metrics.succeeded.add(1);
-                file
-            }
-            Err(error) => {
-                self.observation_metrics.failed.add(1);
-                return Err(error);
-            }
+        let expr = self.spill_state.spill_expr.clone();
+        let manager = self.spill_state.spill_manager.clone();
+        let batch_size = self.batch_size;
+        let reservation = self.reservation.split(sort_memory);
+        let task = SpillTask::spawn(move || {
+            // Release only the lexsort workspace after the permutation is
+            // built. The input and gather reservation outlive the iterator.
+            let held = reservation;
+            let workspace = held.split(index_workspace.saturating_sub(chunk));
+            let sorted = IncrementalSortIterator::new(emit, expr, batch_size)
+                .inspect(move |_| { workspace.free(); });
+            let (file, max_record_batch_memory) = manager
+                .spill_record_batch_iter_and_return_max_batch_memory(sorted, "HashAggSpill")?
+                .ok_or_else(|| internal_datafusion_err!("Calling spill with no intermediate batch to spill"))?;
+            Ok(SortedSpillFile { file, max_record_batch_memory })
+        });
+        Ok(Some(ExecutionState::Spilling(task, rows)))
+    }
+
+    fn poll_spill(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let ExecutionState::Spilling(task, rows) = &mut self.exec_state else {
+            unreachable!()
         };
-
-        // Shrink the memory we allocated for sorting as the sorting is fully done at this point.
-        self.reservation.shrink(sort_memory);
-
-        match spillfile {
-            Some((spillfile, max_record_batch_memory)) => {
-                self.spill_state.spills.push(SortedSpillFile {
-                    file: spillfile,
-                    max_record_batch_memory,
-                })
-            }
-            None => {
-                return internal_err!("Calling spill with no intermediate batch to spill");
-            }
+        let result = ready!(std::pin::Pin::new(task).poll(cx));
+        let rows = *rows;
+        self.exec_state = ExecutionState::Done;
+        let file = result.inspect_err(|_| self.observation_metrics.failed.add(1))?;
+        self.observation_metrics.successful_rows.add(rows);
+        self.observation_metrics.succeeded.add(1);
+        self.spill_state.spills.push(file);
+        if self.input_done {
+            self.start_spill_merge()?;
+        } else {
+            self.clear_shrink(self.batch_size);
+            self.update_memory_reservation()?;
         }
-
-        Ok(())
+        self.exec_state = ExecutionState::ReadingInput;
+        Poll::Ready(Ok(()))
     }
 
     /// Clear memory and shrink capacities to the given number of rows.
@@ -1438,6 +1550,50 @@ impl GroupedHashAggregateStreamInner {
             return false;
         };
         group_values_soft_limit <= self.group_values.len()
+    }
+
+    fn start_spill_merge(&mut self) -> Result<()> {
+        // Mark that we're switching to stream merging mode.
+        self.spill_state.is_stream_merging = true;
+
+        self.input = StreamingMergeBuilder::new()
+            .with_schema(Arc::clone(&self.spill_state.spill_schema))
+            .with_spill_manager(self.spill_state.spill_manager.clone())
+            .with_sorted_spill_files(std::mem::take(&mut self.spill_state.spills))
+            .with_expressions(&self.spill_state.spill_expr)
+            .with_metrics(self.baseline_metrics.clone())
+            .with_batch_size(self.batch_size)
+            .with_reservation(self.reservation.new_empty())
+            .with_merge_pass_counter(self.observation_metrics.merge_passes.clone())
+            .with_execution_guard(self.observation.clone())
+            .build()?;
+        self.input_done = false;
+
+        // Reset the group values collectors.
+        self.clear_all();
+
+        // We can now use `GroupOrdering::Full` since the spill files are sorted
+        // on the grouping columns.
+        self.group_ordering = GroupOrdering::Full(GroupOrderingFull::new());
+
+        // Recreate group_values to use streaming mode (GroupValuesColumn<true>
+        // with scalarized_intern) which preserves input row order, as required
+        // by GroupOrderingFull. This is only needed for multi-column group by,
+        // since single-column uses GroupValuesPrimitive which is always safe.
+        let group_schema = self
+            .spill_state
+            .merging_group_by
+            .group_schema(&self.spill_state.spill_schema)?;
+        if group_schema.fields().len() > 1 {
+            self.group_values = new_group_values(group_schema, &self.group_ordering)?;
+        }
+
+        // Use `OutOfMemoryMode::ReportError` from this point on
+        // to ensure we don't spill the spilled data to disk again.
+        self.oom_mode = OutOfMemoryMode::ReportError;
+
+        self.update_memory_reservation()?;
+        Ok(())
     }
 
     /// Finalizes reading of the input stream and prepares for producing output values.
@@ -1465,50 +1621,12 @@ impl GroupedHashAggregateStreamInner {
             // instead.
             // Spilling to disk and reading back also ensures batch size is consistent
             // rather than potentially having one significantly larger last batch.
-            self.spill()?;
-
-            // Mark that we're switching to stream merging mode.
-            self.spill_state.is_stream_merging = true;
-
-            self.input = StreamingMergeBuilder::new()
-                .with_schema(Arc::clone(&self.spill_state.spill_schema))
-                .with_spill_manager(self.spill_state.spill_manager.clone())
-                .with_sorted_spill_files(std::mem::take(&mut self.spill_state.spills))
-                .with_expressions(&self.spill_state.spill_expr)
-                .with_metrics(self.baseline_metrics.clone())
-                .with_batch_size(self.batch_size)
-                .with_reservation(self.reservation.new_empty())
-                .with_merge_pass_counter(self.observation_metrics.merge_passes.clone())
-                .with_execution_guard(self.observation.clone())
-                .build()?;
-            self.input_done = false;
-
-            // Reset the group values collectors.
-            self.clear_all();
-
-            // We can now use `GroupOrdering::Full` since the spill files are sorted
-            // on the grouping columns.
-            self.group_ordering = GroupOrdering::Full(GroupOrderingFull::new());
-
-            // Recreate group_values to use streaming mode (GroupValuesColumn<true>
-            // with scalarized_intern) which preserves input row order, as required
-            // by GroupOrderingFull. This is only needed for multi-column group by,
-            // since single-column uses GroupValuesPrimitive which is always safe.
-            let group_schema = self
-                .spill_state
-                .merging_group_by
-                .group_schema(&self.spill_state.spill_schema)?;
-            if group_schema.fields().len() > 1 {
-                self.group_values = new_group_values(group_schema, &self.group_ordering)?;
+            if let Some(waiting) = self.spill()? {
+                waiting
+            } else {
+                self.start_spill_merge()?;
+                ExecutionState::ReadingInput
             }
-
-            // Use `OutOfMemoryMode::ReportError` from this point on
-            // to ensure we don't spill the spilled data to disk again.
-            self.oom_mode = OutOfMemoryMode::ReportError;
-
-            self.update_memory_reservation()?;
-
-            ExecutionState::ReadingInput
         };
         timer.done();
         Ok(())
@@ -1533,14 +1651,36 @@ impl GroupedHashAggregateStreamInner {
     ///
     /// Returns `Some(ExecutionState)` if the state should be changed, None otherwise.
     fn switch_to_skip_aggregation(&mut self) -> Result<Option<ExecutionState>> {
-        if let Some(probe) = self.skip_aggregation_probe.as_mut()
-            && probe.should_skip()
-            && let Some(batch) = self.emit(EmitTo::All, false)?
-        {
-            return Ok(Some(ExecutionState::ProducingOutput(batch)));
-        };
-
-        Ok(None)
+        if !self.should_skip_aggregation() {
+            return Ok(None);
+        }
+        // The probe latches: after draining this output we only transform
+        // batches to states, never intern a group again. Transfer the
+        // reservation directly from the table to the unsliced output.
+        let batch = self.emit_batch(EmitTo::All, false)?;
+        self.clear_all();
+        // The probe can latch before the first reservation. These buffers
+        // already exist and draining them is how we release the memory.
+        let retained = batch.as_ref().map_or(0, get_record_batch_memory_size);
+        let size = self.reservation_size(retained)?;
+        self.spill_state.peak_mem_used.set_max(size);
+        if self.reservation.try_resize(size).is_err() {
+            // No allocation here: the output already exists. Keep the
+            // previous charge and claim as much of the shortfall as fits.
+            // Only the one-way transition to draining can take this path.
+            let mut refused = size;
+            while refused.saturating_sub(self.reservation.size()) > 1 {
+                let current = self.reservation.size();
+                let target = current + (refused - current) / 2;
+                if self.reservation.try_resize(target).is_err() {
+                    refused = target;
+                }
+            }
+        }
+        Ok(Some(batch.map_or(
+            ExecutionState::SkippingAggregation,
+            ExecutionState::ProducingOutput,
+        )))
     }
 
     /// Returns true if the aggregation probe indicates that aggregation
@@ -1641,8 +1781,9 @@ mod tests {
         let input_partitions = vec![vec![batch]];
 
         // Create constrained memory to trigger early emission but not completely fail
+        let pool = crate::test::memory_pool::bounded(1024);
         let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(1024, 1.0) // small enough to start but will trigger pressure
+            .with_memory_pool(Arc::clone(&pool))
             .build_arc()?;
 
         let mut task_ctx = TaskContext::default().with_runtime(runtime);
@@ -1710,6 +1851,8 @@ mod tests {
             total_output_groups, num_groups,
             "Unexpected number of groups",
         );
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
 
         Ok(())
     }

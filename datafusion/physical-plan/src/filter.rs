@@ -326,6 +326,45 @@ impl FilterExec {
         &self.projection
     }
 
+    /// Use statistics for the same partition already collected by the caller.
+    pub fn statistics_from_input(
+        &self,
+        input_stats: Statistics,
+        partition: Option<usize>,
+    ) -> Result<Statistics> {
+        // Retain interval analysis for column bounds. A planner estimate
+        // replaces the row/byte calculation, never scales its result again.
+        let input_rows = input_stats.num_rows;
+        let input_bytes = input_stats.total_byte_size;
+        let mut stats = Self::statistics_helper(
+            &self.input.schema(),
+            input_stats,
+            self.predicate(),
+            self.default_selectivity,
+        )?;
+        if let Some(rows) = self.estimated_rows {
+            let rows = match partition {
+                None => rows,
+                Some(i) => {
+                    let n = self.properties().output_partitioning().partition_count().max(1);
+                    rows / n + usize::from(i < rows % n)
+                }
+            };
+            stats.num_rows = Precision::Inexact(rows);
+            for col in &mut stats.column_statistics {
+                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
+            }
+            stats.total_byte_size = match (input_rows.get_value(), input_bytes.get_value()) {
+                (Some(&n), Some(&bytes)) if n > 0 => Precision::Inexact(
+                    (bytes as u128 * rows as u128).div_ceil(n as u128)
+                        .min(usize::MAX as u128) as usize,
+                ),
+                _ => Precision::Absent,
+            };
+        }
+        Ok(stats.project(self.projection.as_ref()))
+    }
+
     /// Calculates `Statistics` for `FilterExec`, by applying selectivity (either default, or estimated) to input statistics.
     fn statistics_helper(
         schema: &SchemaRef,
@@ -597,37 +636,7 @@ impl ExecutionPlan for FilterExec {
     /// predicate's selectivity value can be determined for the incoming data.
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
         let input_stats = self.input.partition_statistics(partition)?;
-        // Retain interval analysis for column bounds. A planner estimate
-        // replaces the row/byte calculation, never scales its result again.
-        let input_rows = input_stats.num_rows;
-        let input_bytes = input_stats.total_byte_size;
-        let mut stats = Self::statistics_helper(
-            &self.input.schema(),
-            input_stats,
-            self.predicate(),
-            self.default_selectivity,
-        )?;
-        if let Some(rows) = self.estimated_rows {
-            let rows = match partition {
-                None => rows,
-                Some(i) => {
-                    let n = self.properties().output_partitioning().partition_count().max(1);
-                    rows / n + usize::from(i < rows % n)
-                }
-            };
-            stats.num_rows = Precision::Inexact(rows);
-            for col in &mut stats.column_statistics {
-                col.distinct_count = col.distinct_count.to_inexact().map(|n| n.min(rows));
-            }
-            stats.total_byte_size = match (input_rows.get_value(), input_bytes.get_value()) {
-                (Some(&n), Some(&bytes)) if n > 0 => Precision::Inexact(
-                    (bytes as u128 * rows as u128).div_ceil(n as u128)
-                        .min(usize::MAX as u128) as usize,
-                ),
-                _ => Precision::Absent,
-            };
-        }
-        Ok(stats.project(self.projection.as_ref()))
+        self.statistics_from_input(input_stats, partition)
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {

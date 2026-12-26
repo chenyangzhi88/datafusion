@@ -92,6 +92,7 @@ pub struct SortPreservingMergeExec {
     metrics: ExecutionPlanMetricsSet,
     /// Optional number of rows to fetch. Stops producing rows after this fetch
     fetch: Option<usize>,
+    skip: usize,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
     /// Use round-robin selection of tied winners of loser tree
@@ -109,9 +110,21 @@ impl SortPreservingMergeExec {
             expr,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: None,
+            skip: 0,
             cache: Arc::new(cache),
             enable_round_robin_repartition: true,
         }
+    }
+
+    /// Discard this many merged winners before counting rows towards fetch.
+    pub fn with_skip(mut self, skip: usize) -> Self {
+        self.skip = skip;
+        self
+    }
+
+    /// Number of winners discarded before producing the first output row.
+    pub fn skip(&self) -> usize {
+        self.skip
     }
 
     /// Sets the number of rows to fetch
@@ -192,6 +205,9 @@ impl DisplayAs for SortPreservingMergeExec {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(f, "SortPreservingMergeExec: [{}]", self.expr)?;
+                if self.skip != 0 {
+                    write!(f, ", skip={}", self.skip)?;
+                }
                 if let Some(fetch) = self.fetch {
                     write!(f, ", fetch={fetch}")?;
                 };
@@ -199,6 +215,9 @@ impl DisplayAs for SortPreservingMergeExec {
                 Ok(())
             }
             DisplayFormatType::TreeRender => {
+                if self.skip != 0 {
+                    writeln!(f, "offset={}", self.skip)?;
+                }
                 if let Some(fetch) = self.fetch {
                     writeln!(f, "limit={fetch}")?;
                 };
@@ -241,6 +260,7 @@ impl ExecutionPlan for SortPreservingMergeExec {
             expr: self.expr.clone(),
             metrics: self.metrics.clone(),
             fetch: limit,
+            skip: self.skip,
             cache: Arc::clone(&self.cache),
             enable_round_robin_repartition: true,
         }))
@@ -283,6 +303,7 @@ impl ExecutionPlan for SortPreservingMergeExec {
         check_if_same_properties!(self, children);
         Ok(Arc::new(
             SortPreservingMergeExec::new(self.expr.clone(), children.swap_remove(0))
+                .with_skip(self.skip)
                 .with_fetch(self.fetch),
         ))
     }
@@ -310,27 +331,13 @@ impl ExecutionPlan for SortPreservingMergeExec {
 
         match input_partitions {
             0 => internal_err!("SortPreservingMergeExec requires at least one input partition"),
-            1 => match self.fetch {
-                Some(fetch) => {
-                    let stream = self.input.execute(0, context)?;
-                    debug!(
-                        "Done getting stream for SortPreservingMergeExec::execute with 1 input with {fetch}"
-                    );
-                    Ok(Box::pin(LimitStream::new(
-                        stream,
-                        0,
-                        Some(fetch),
-                        BaselineMetrics::new(&self.metrics, partition),
-                    )))
-                }
-                None => {
-                    let stream = self.input.execute(0, context);
-                    debug!(
-                        "Done getting stream for SortPreservingMergeExec::execute with 1 input without fetch"
-                    );
-                    stream
-                }
-            },
+            1 if self.skip == 0 && self.fetch.is_none() => self.input.execute(0, context),
+            1 => Ok(Box::pin(LimitStream::new(
+                self.input.execute(0, context)?,
+                self.skip,
+                self.fetch,
+                BaselineMetrics::new(&self.metrics, partition),
+            ))),
             _ => {
                 let metrics =
                     super::observation::SortExecutionMetrics::new(&self.metrics, partition);
@@ -362,7 +369,7 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     .with_fetch(self.fetch)
                     .with_reservation(reservation)
                     .with_round_robin_tie_breaker(self.enable_round_robin_repartition)
-                    .build()?;
+                    .build_with_skip(self.skip)?;
 
                 debug!("Got stream result from SortPreservingMergeStream::new_from_receivers");
 
@@ -401,6 +408,7 @@ impl ExecutionPlan for SortPreservingMergeExec {
 
         Ok(Some(Arc::new(
             SortPreservingMergeExec::new(updated_exprs, make_with_child(projection, self.input())?)
+                .with_skip(self.skip)
                 .with_fetch(self.fetch()),
         )))
     }

@@ -421,7 +421,73 @@ impl<T: ArrowNumericType> SlidingSumAccumulator<T> {
     }
 }
 
+/// Apply the same Arrow reduction to each entering and leaving slice as
+/// update_batch/retract_batch. In particular, do not reassociate float sums.
+pub(crate) fn sliding_sum_frames<T: ArrowNumericType>(
+    input: &ArrayRef,
+    frames: datafusion_expr::RollingFrames<'_>,
+    mut last: std::ops::Range<usize>,
+    (sum, count): (&mut Option<T::Native>, &mut u64),
+    output: DataType,
+    render: impl Fn(Option<T::Native>, u64) -> Result<Option<T::Native>>,
+) -> Result<Option<ArrayRef>> {
+    let Some(array) = input.as_any().downcast_ref::<arrow::array::PrimitiveArray<T>>() else {
+        return Ok(None);
+    };
+    let mut out = arrow::array::PrimitiveBuilder::<T>::with_capacity(frames.len())
+        .with_data_type(output);
+    for i in 0..frames.len() {
+        frames.check(i)?;
+        let frame = frames.at(i);
+        if !last.is_empty() && !frame.is_empty() && frame.start >= last.end {
+            *sum = None;
+            *count = 0;
+            last = frame.start..frame.start;
+        }
+        let enter = if last.is_empty() { frame.start } else { last.end };
+        if !frame.is_empty() && enter < frame.end {
+            let batch = array.slice(enter, frame.end - enter);
+            *count += (batch.len() - batch.null_count()) as u64;
+            if let Some(part) = arrow::compute::sum(&batch) {
+                *sum = Some(sum.unwrap_or_default().add_wrapping(part));
+            }
+        }
+        let leave = last.end.min(frame.start);
+        if !last.is_empty() && last.start < leave {
+            let batch = array.slice(last.start, leave - last.start);
+            *count -= (batch.len() - batch.null_count()) as u64;
+            if let Some(part) = arrow::compute::sum(&batch) {
+                *sum = Some(sum.unwrap_or_default().sub_wrapping(part));
+            }
+        }
+        if *count == 0 {
+            *sum = None;
+            out.append_null();
+        } else {
+            out.append_option(render(*sum, *count)?);
+        }
+        last = frame.clone();
+    }
+    Ok(Some(std::sync::Arc::new(out.finish())))
+}
+
 impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
+    fn try_rolling_frames(
+        &mut self, input: &ArrayRef, rows: std::ops::Range<usize>,
+        frames: Option<datafusion_expr::RollingFrames<'_>>, last: std::ops::Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        let Some(frames) = frames.filter(|f| f.fits(input.len(), &rows, &last)) else {
+            return Ok(None);
+        };
+        let mut sum = (self.count != 0).then_some(self.sum);
+        let result = sliding_sum_frames::<T>(
+            input, frames, last, (&mut sum, &mut self.count), self.data_type.clone(),
+            |sum, _| Ok(sum),
+        )?;
+        self.sum = sum.unwrap_or_default();
+        Ok(result)
+    }
+
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?, self.count.into()])
     }
@@ -461,6 +527,9 @@ impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
             self.sum = self.sum.sub_wrapping(x)
         }
         self.count -= (values.len() - values.null_count()) as u64;
+        if self.count == 0 {
+            self.sum = T::Native::default();
+        }
         Ok(())
     }
 

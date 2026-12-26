@@ -37,7 +37,6 @@ use field::WindowUDFFieldArgs;
 use std::any::Any;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::iter;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -281,19 +280,52 @@ impl PartitionEvaluator for RankEvaluator {
         range: &Range<usize>,
     ) -> Result<ScalarValue> {
         let row_idx = range.start;
-        // There is no argument, values are order by column values (where rank is calculated)
-        let range_columns = values;
-        let last_rank_data = get_row_at_idx(range_columns, row_idx)?;
-        let new_rank_encountered =
-            if let Some(state_last_rank_data) = &self.state.last_rank_data {
-                // if rank data changes, new rank is encountered
-                state_last_rank_data != &last_rank_data
-            } else {
-                // First rank seen
-                true
-            };
+        // Reuse the current peer's slots for the common one- and two-key
+        // orders. Finish reading both keys before mutating the frontier.
+        let changed = |old: &ScalarValue, key: &ArrayRef| -> Result<Option<ScalarValue>> {
+            // Borrow equal strings/weights. Float peers still use ScalarValue
+            // equality (including signed zero and NaN payloads).
+            if matches!(key.data_type(), DataType::Binary | DataType::LargeBinary
+                | DataType::BinaryView | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+                && old.eq_array(key, row_idx).unwrap_or(false)
+            {
+                return Ok(None);
+            }
+            let value = ScalarValue::try_from_array(key, row_idx)?;
+            Ok((&value != old).then_some(value))
+        };
+        let new_rank_encountered = match (self.state.last_rank_data.as_deref_mut(), values) {
+            (Some([old]), [key]) => {
+                if let Some(value) = changed(old, key)? {
+                    *old = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some([a, b]), [x, y]) => {
+                let left = changed(a, x)?;
+                let right = changed(b, y)?;
+                let different = left.is_some() || right.is_some();
+                if let Some(value) = left {
+                    *a = value;
+                }
+                if let Some(value) = right {
+                    *b = value;
+                }
+                different
+            }
+            _ => {
+                let row = get_row_at_idx(values, row_idx)?;
+                if self.state.last_rank_data.as_ref() == Some(&row) {
+                    false
+                } else {
+                    self.state.last_rank_data = Some(row);
+                    true
+                }
+            }
+        };
         if new_rank_encountered {
-            self.state.last_rank_data = Some(last_rank_data);
             self.state.last_rank_boundary += self.state.current_group_count;
             self.state.current_group_count = 1;
             self.state.n_rank += 1;
@@ -318,48 +350,26 @@ impl PartitionEvaluator for RankEvaluator {
         num_rows: usize,
         ranks_in_partition: &[Range<usize>],
     ) -> Result<ArrayRef> {
-        let result: ArrayRef = match self.rank_type {
-            RankType::Basic => Arc::new(UInt64Array::from_iter_values(
-                ranks_in_partition
-                    .iter()
-                    .scan(1_u64, |acc, range| {
-                        let len = range.end - range.start;
-                        let result = iter::repeat_n(*acc, len);
-                        *acc += len as u64;
-                        Some(result)
-                    })
-                    .flatten(),
-            )),
-
-            RankType::Dense => Arc::new(UInt64Array::from_iter_values(
-                ranks_in_partition
-                    .iter()
-                    .zip(1u64..)
-                    .flat_map(|(range, rank)| {
-                        let len = range.end - range.start;
-                        iter::repeat_n(rank, len)
-                    }),
-            )),
-
-            RankType::Percent => {
-                let denominator = num_rows as f64;
-
-                Arc::new(Float64Array::from_iter_values(
-                    ranks_in_partition
-                        .iter()
-                        .scan(0_u64, |acc, range| {
-                            let len = range.end - range.start;
-                            let value = (*acc as f64) / (denominator - 1.0).max(1.0);
-                            let result = iter::repeat_n(value, len);
-                            *acc += len as u64;
-                            Some(result)
-                        })
-                        .flatten(),
-                ))
+        // Each group contributes one constant run. Keep the input order
+        // and the same floating point division as the scalar definition.
+        let mut preceding = 0_usize;
+        if self.rank_type == RankType::Percent {
+            let denominator = (num_rows as f64 - 1.0).max(1.0);
+            let mut values = Vec::with_capacity(num_rows);
+            for group in ranks_in_partition {
+                let value = preceding as f64 / denominator;
+                preceding += group.len();
+                values.resize(preceding, value);
             }
-        };
-
-        Ok(result)
+            return Ok(Arc::new(Float64Array::from(values)));
+        }
+        let mut values = Vec::with_capacity(num_rows);
+        for (dense, group) in ranks_in_partition.iter().enumerate() {
+            let rank = if self.rank_type == RankType::Dense { dense } else { preceding };
+            preceding += group.len();
+            values.resize(preceding, rank as u64 + 1);
+        }
+        Ok(Arc::new(UInt64Array::from(values)))
     }
 
     fn supports_bounded_execution(&self) -> bool {

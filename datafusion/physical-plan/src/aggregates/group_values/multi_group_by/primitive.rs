@@ -206,7 +206,7 @@ impl<T: ArrowPrimitiveType, const NULLABLE: bool> GroupColumn
         match (NULLABLE, all_null_or_non_null) {
             (true, Nulls::Some) => {
                 for &row in rows {
-                    if array.is_null(row) {
+                    if arr.is_null(row) {
                         self.nulls.append(true);
                         self.group_values.push(T::default_value());
                     } else {
@@ -216,22 +216,23 @@ impl<T: ArrowPrimitiveType, const NULLABLE: bool> GroupColumn
                 }
             }
 
-            (true, Nulls::None) => {
-                self.nulls.append_n(rows.len(), false);
-                for &row in rows {
-                    self.group_values.push(arr.value(row));
-                }
-            }
-
             (true, Nulls::All) => {
                 self.nulls.append_n(rows.len(), true);
                 self.group_values
                     .extend(iter::repeat_n(T::default_value(), rows.len()));
             }
 
-            (false, _) => {
-                for &row in rows {
-                    self.group_values.push(arr.value(row));
+            (true, Nulls::None) | (false, _) => {
+                if NULLABLE {
+                    self.nulls.append_n(rows.len(), false);
+                }
+                let values = arr.values();
+                // A high-cardinality batch often appends every row. The
+                // input buffer already includes the Arrow slice offset.
+                if rows.len() == num_rows && rows.iter().copied().eq(0..num_rows) {
+                    self.group_values.extend_from_slice(values);
+                } else {
+                    self.group_values.extend(rows.iter().map(|&row| values[row]));
                 }
             }
         }

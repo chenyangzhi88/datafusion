@@ -28,12 +28,13 @@ use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
 use crate::joins::MapOffset;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::exec::JoinLeftData;
+use crate::joins::hash_join::exec::{JoinLeftData, probe_only_existence};
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
 use crate::joins::utils::{
-    OnceFut, equal_rows_arr, get_final_indices_from_shared_bitmap,
+    OnceFut, equal_rows_arr, get_final_indices_from_shared_bitmap, new_empty_schema_batch,
+    unmatched_probe_rows,
 };
 use crate::{
     RecordBatchStream, SendableRecordBatchStream, handle_state,
@@ -133,6 +134,8 @@ pub(super) enum HashJoinStreamState {
     ProcessProbeBatch(ProcessProbeBatchState),
     /// Indicates that probe-side has been fully processed
     ExhaustedProbeSide,
+    /// Restore large build payloads one output batch at a time.
+    FinalRows(UInt64Array, UInt32Array),
     /// Indicates that HashJoinStream execution is completed
     Completed,
 }
@@ -224,6 +227,8 @@ pub(super) struct HashJoinStream {
     /// Output buffer for coalescing small batches into larger ones with optional fetch limit.
     /// Uses `LimitedBatchCoalescer` to efficiently combine batches and absorb limit with 'fetch'
     output_buffer: LimitedBatchCoalescer,
+    /// No probe output is needed. Keep the coalescer's FETCH 0 stop check.
+    bitmap_only: bool,
     /// Whether this is a null-aware anti join
     null_aware: bool,
 }
@@ -291,6 +296,7 @@ pub(super) fn lookup_join_hashmap(
     hashes_buffer: &[u64],
     limit: usize,
     offset: MapOffset,
+    recycle_after_output: bool,
     probe_indices_buffer: &mut Vec<u32>,
     build_indices_buffer: &mut Vec<u64>,
 ) -> Result<(UInt64Array, UInt32Array, Option<MapOffset>)> {
@@ -317,9 +323,12 @@ pub(super) fn lookup_join_hashmap(
         null_equality,
     )?;
 
-    // Reclaim buffers
-    *build_indices_buffer = build_indices_unfiltered.into_parts().1.into();
-    *probe_indices_buffer = probe_indices_unfiltered.into_parts().1.into();
+    // When the equality check returns the original arrays, taking a Vec
+    // here would copy shared buffers. Reclaim after the output borrows end.
+    if !recycle_after_output || build_indices.len() != build_indices_unfiltered.len() {
+        *build_indices_buffer = build_indices_unfiltered.into_parts().1.into();
+        *probe_indices_buffer = probe_indices_unfiltered.into_parts().1.into();
+    }
 
     Ok((build_indices, probe_indices, next_offset))
 }
@@ -402,6 +411,8 @@ impl HashJoinStream {
             build_waiter: None,
             mode,
             output_buffer,
+            bitmap_only: fetch != Some(0)
+                && matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark),
             null_aware,
         }
     }
@@ -415,10 +426,7 @@ impl HashJoinStream {
         loop {
             // First, check if we have any completed batches ready to emit
             if let Some(batch) = self.output_buffer.next_completed_batch() {
-                return self
-                    .join_metrics
-                    .baseline
-                    .record_poll(Poll::Ready(Some(Ok(batch))));
+                return Poll::Ready(Some(Ok(batch)));
             }
 
             // Check if the coalescer has finished (limit reached and flushed)
@@ -441,6 +449,9 @@ impl HashJoinStream {
                 }
                 HashJoinStreamState::ExhaustedProbeSide => {
                     handle_state!(self.process_unmatched_build_batch())
+                }
+                HashJoinStreamState::FinalRows(..) => {
+                    handle_state!(self.emit_final_rows())
                 }
                 HashJoinStreamState::Completed if !self.output_buffer.is_empty() => {
                     // Flush any remaining buffered data
@@ -649,7 +660,6 @@ impl HashJoinStream {
         if is_empty && self.filter.is_none() {
             let result = build_batch_empty_build_side(
                 &self.schema,
-                build_side.left_data.batch(),
                 &state.batch,
                 &self.column_indices,
                 self.join_type,
@@ -662,6 +672,10 @@ impl HashJoinStream {
         }
 
         // get the matched by join keys indices
+        let existence = probe_only_existence(self.join_type, self.filter.is_some());
+        let reuse_indices = self.filter.is_none()
+            && (existence || self.bitmap_only || matches!(self.join_type, JoinType::Inner | JoinType::Left));
+        let mut probe_only = false;
         let (left_indices, right_indices, next_offset) = match build_side.left_data.map()
         {
             Map::HashMap(map) => lookup_join_hashmap(
@@ -672,32 +686,44 @@ impl HashJoinStream {
                 &self.hashes_buffer,
                 self.batch_size,
                 state.offset,
+                reuse_indices,
                 &mut self.probe_indices_buffer,
                 &mut self.build_indices_buffer,
             )?,
             Map::ArrayMap(array_map) => {
-                let next_offset = array_map.get_matched_indices_with_limit_offset(
+                probe_only = existence;
+                let next_offset = array_map.lookup_indices(
                     &state.values,
                     self.batch_size,
                     state.offset,
+                    probe_only,
                     &mut self.probe_indices_buffer,
                     &mut self.build_indices_buffer,
                 )?;
-                (
-                    UInt64Array::from(self.build_indices_buffer.clone()),
-                    UInt32Array::from(self.probe_indices_buffer.clone()),
-                    next_offset,
-                )
+                let (left, right) = if reuse_indices {
+                    (
+                        std::mem::take(&mut self.build_indices_buffer),
+                        std::mem::take(&mut self.probe_indices_buffer),
+                    )
+                } else {
+                    (self.build_indices_buffer.clone(), self.probe_indices_buffer.clone())
+                };
+                (UInt64Array::from(left), UInt32Array::from(right), next_offset)
             }
         };
 
-        let distinct_right_indices_count = count_distinct_sorted_indices(&right_indices);
+        let distinct_right_indices_count = if probe_only {
+            right_indices.len()
+        } else {
+            count_distinct_sorted_indices(&right_indices)
+        };
 
         self.join_metrics
             .probe_hit_rate
             .add_part(distinct_right_indices_count);
 
-        self.join_metrics.avg_fanout.add_part(left_indices.len());
+        // Both members of a candidate pair previously had the same length.
+        self.join_metrics.avg_fanout.add_part(right_indices.len());
 
         self.join_metrics
             .avg_fanout
@@ -749,6 +775,22 @@ impl HashJoinStream {
             n => Some(right_indices.value(n - 1) as usize),
         };
 
+        // These joins emit only from the final visited bitmap. Still consume
+        // every probe batch and residual, including NULL-aware anti checks.
+        if self.bitmap_only {
+            if reuse_indices && self.build_indices_buffer.is_empty() {
+                self.build_indices_buffer = left_indices.into_parts().1.into();
+                self.probe_indices_buffer = right_indices.into_parts().1.into();
+            }
+            timer.done();
+            if let Some(offset) = next_offset {
+                state.advance(offset, last_joined_right_idx);
+            } else {
+                self.state = HashJoinStreamState::FetchProbeBatch;
+            }
+            return Ok(StatefulStreamResult::Continue);
+        }
+
         // Calculate range and perform alignment.
         // In case probe batch has been processed -- align all remaining rows.
         let index_alignment_range_start = state.joined_probe_idx.map_or(0, |v| v + 1);
@@ -758,33 +800,50 @@ impl HashJoinStream {
             last_joined_right_idx.map_or(0, |v| v + 1)
         };
 
-        let (left_indices, right_indices) = adjust_indices_by_join_type(
-            left_indices,
-            right_indices,
-            index_alignment_range_start..index_alignment_range_end,
-            self.join_type,
-            self.right_side_ordered,
-        )?;
+        let range = index_alignment_range_start..index_alignment_range_end;
+        // After collision checks the ordinary hash map can also have
+        // one hit per probe. A chain split at a batch boundary may repeat
+        // the previous row, so verify membership in this alignment range.
+        let direct_hits = probe_only || (existence
+            && distinct_right_indices_count == right_indices.len()
+            && right_indices.values().first().is_none_or(|&i| range.contains(&(i as usize))));
+        let (left_indices, right_indices) = if direct_hits {
+            (left_indices, right_indices)
+        } else {
+            adjust_indices_by_join_type(
+                left_indices, right_indices, range.clone(), self.join_type, self.right_side_ordered,
+            )?
+        };
 
-        // Build output batch and push to coalescer
-        let (build_batch, probe_batch, join_side) =
-            if self.join_type == JoinType::RightMark {
-                (&state.batch, build_side.left_data.batch(), JoinSide::Right)
-            } else {
-                (build_side.left_data.batch(), &state.batch, JoinSide::Left)
-            };
+        // A chain-head probe is already deduplicated. For a zero-column
+        // projection even the anti complement is needed only as a count.
+        let anti = direct_hits && self.join_type == JoinType::RightAnti;
+        let batch = if anti && self.schema.fields().is_empty() {
+            new_empty_schema_batch(&self.schema, range.len() - right_indices.len())?
+        } else {
+            let (build_batch, probe_batch, join_side) =
+                if self.join_type == JoinType::RightMark {
+                    (&state.batch, build_side.left_data.batch(), JoinSide::Right)
+                } else {
+                    (build_side.left_data.batch(), &state.batch, JoinSide::Left)
+                };
+            let missing = anti.then(|| unmatched_probe_rows(range, &right_indices));
+            build_batch_from_indices(
+                &self.schema,
+                build_batch,
+                probe_batch,
+                &left_indices,
+                missing.as_ref().unwrap_or(&right_indices),
+                &self.column_indices,
+                join_side,
+                self.join_type,
+            )?
+        };
 
-        let batch = build_batch_from_indices(
-            &self.schema,
-            build_batch,
-            probe_batch,
-            &left_indices,
-            &right_indices,
-            &self.column_indices,
-            join_side,
-            self.join_type,
-        )?;
-
+        if reuse_indices && self.build_indices_buffer.is_empty() {
+            self.build_indices_buffer = left_indices.into_parts().1.into();
+            self.probe_indices_buffer = right_indices.into_parts().1.into();
+        }
         let push_status = self.output_buffer.push_batch(batch)?;
 
         timer.done();
@@ -811,7 +870,7 @@ impl HashJoinStream {
 
     /// Processes unmatched build-side rows for certain join types and produces output batch
     ///
-    /// Updates state to `Completed`
+    /// Large view-backed payloads may need several final batches.
     fn process_unmatched_build_batch(
         &mut self,
     ) -> Result<StatefulStreamResult<Option<RecordBatch>>> {
@@ -889,28 +948,60 @@ impl HashJoinStream {
         timer.done();
 
         self.state = HashJoinStreamState::Completed;
-
-        // Push final unmatched indices to output buffer
-        if !left_side.is_empty() {
-            let empty_right_batch = RecordBatch::new_empty(self.right.schema());
-            let batch = build_batch_from_indices(
-                &self.schema,
-                build_side.left_data.batch(),
-                &empty_right_batch,
-                &left_side,
-                &right_side,
-                &self.column_indices,
-                JoinSide::Left,
-                self.join_type,
-            )?;
-            let push_status = self.output_buffer.push_batch(batch)?;
-
-            // If limit reached, finish the coalescer
-            if push_status == PushBatchStatus::LimitReached {
-                self.output_buffer.finish()?;
-            }
+        if left_side.is_empty() {
+            return Ok(StatefulStreamResult::Continue);
         }
+        use arrow::datatypes::DataType;
+        let build = build_side.left_data.batch();
+        if left_side.len() > self.batch_size
+            && self.column_indices.iter().enumerate().any(|(i, col)| {
+                col.side == JoinSide::Left && matches!(
+                    (build.column(col.index).data_type(), self.schema.field(i).data_type()),
+                    (DataType::Utf8View, DataType::Utf8) | (DataType::BinaryView, DataType::Binary)
+                )
+            })
+        {
+            self.state = HashJoinStreamState::FinalRows(left_side, right_side);
+            return Ok(StatefulStreamResult::Continue);
+        }
+        self.push_final_rows(&left_side, &right_side)
+    }
 
+    fn emit_final_rows(&mut self) -> Result<StatefulStreamResult<Option<RecordBatch>>> {
+        let HashJoinStreamState::FinalRows(left, right) = &self.state else {
+            unreachable!()
+        };
+        let len = self.batch_size.min(left.len());
+        let rows = (left.slice(0, len), right.slice(0, len));
+        self.state = if len < left.len() {
+            HashJoinStreamState::FinalRows(
+                left.slice(len, left.len() - len), right.slice(len, right.len() - len),
+            )
+        } else {
+            HashJoinStreamState::Completed
+        };
+        self.push_final_rows(&rows.0, &rows.1)
+    }
+
+    fn push_final_rows(
+        &mut self,
+        left: &UInt64Array,
+        right: &UInt32Array,
+    ) -> Result<StatefulStreamResult<Option<RecordBatch>>> {
+        let batch = build_batch_from_indices(
+            &self.schema,
+            self.build_side.try_as_ready()?.left_data.batch(),
+            &RecordBatch::new_empty(self.right.schema()),
+            left,
+            right,
+            &self.column_indices,
+            JoinSide::Left,
+            self.join_type,
+        )?;
+        if self.output_buffer.push_batch(batch)? == PushBatchStatus::LimitReached {
+            self.output_buffer.finish()?;
+            self.state = HashJoinStreamState::Completed;
+        }
         Ok(StatefulStreamResult::Continue)
     }
 }
@@ -922,6 +1013,8 @@ impl Stream for HashJoinStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        self.poll_next_impl(cx)
+        // Empty build partitions can return probe rows without using the coalescer.
+        let poll = self.poll_next_impl(cx);
+        self.join_metrics.baseline.record_poll(poll)
     }
 }

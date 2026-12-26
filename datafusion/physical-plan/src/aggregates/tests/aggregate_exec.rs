@@ -80,11 +80,14 @@ pub(in crate::aggregates) fn one_row<'a>(
     expression: &'a Arc<dyn PhysicalExpr>,
     row: &'a RecordBatch,
     _: &'a Arc<ConfigOptions>,
-) -> BoxFuture<'a, Result<ArrayRef>> {
+) -> BoxFuture<'a, Result<Option<ArrayRef>>> {
     Box::pin(async move {
+        if row.num_rows() > 1 {
+            return Ok(None);
+        }
         assert_eq!(row.num_rows(), 1);
         tokio::task::yield_now().await;
-        expression.evaluate(row)?.into_array(1)
+        expression.evaluate(row)?.into_array(1).map(Some)
     })
 }
 pub(in crate::aggregates) fn plan(
@@ -208,4 +211,43 @@ fn ordinary_factory_and_partial_reduce_cannot_acquire_raw_callback() {
         datafusion_execution::memory_pool::MemoryPool::reserved(pool.as_ref()),
         0
     );
+}
+
+#[tokio::test]
+async fn ordered_argument_can_lend_a_column_without_combining_updates() {
+    fn complete<'a>(
+        expression: &'a Arc<dyn PhysicalExpr>,
+        input: &'a RecordBatch,
+        _: &'a Arc<ConfigOptions>,
+    ) -> BoxFuture<'a, Result<Option<ArrayRef>>> {
+        Box::pin(async move {
+            assert_eq!(input.num_rows(), 3, "clean argument replayed");
+            expression
+                .evaluate(input)?
+                .into_array(input.num_rows())
+                .map(Some)
+        })
+    }
+    for grouped in [false, true] {
+        let exec =
+            plan(grouped, true, AggregateMode::Single).with_ordered_input_evaluator(Some(complete));
+        let output = crate::collect(Arc::new(exec), Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let mut values = output
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(usize::from(grouped))
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, if grouped { vec![4, 5] } else { vec![9] });
+    }
 }
