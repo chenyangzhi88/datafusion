@@ -1862,6 +1862,8 @@ pub struct AggLimit {
     /// Optional ordering direction for TopK aggregation (true = descending, false = ascending)
     #[prost(bool, optional, tag = "2")]
     pub descending: ::core::option::Option<bool>,
+    #[prost(bool, tag = "3")]
+    pub nulls_first: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AggregateExecNode {

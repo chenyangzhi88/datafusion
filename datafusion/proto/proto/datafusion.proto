@@ -1252,6 +1252,7 @@ message AggLimit {
   uint64 limit = 1;
   // Optional ordering direction for TopK aggregation (true = descending, false = ascending)
   optional bool descending = 2;
+  bool nulls_first = 3;
 }
 
 message AggregateExecNode {

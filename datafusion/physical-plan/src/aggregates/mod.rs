@@ -592,6 +592,8 @@ pub struct LimitOptions {
     /// Optional ordering direction (true = descending, false = ascending)
     /// This is used for TopK aggregation to maintain a priority queue with the correct ordering
     pub descending: Option<bool>,
+    /// Placement of the distinct NULL key, independent of direction.
+    pub nulls_first: bool,
 }
 
 impl LimitOptions {
@@ -600,6 +602,7 @@ impl LimitOptions {
         Self {
             limit,
             descending: None,
+            nulls_first: false,
         }
     }
 
@@ -608,6 +611,7 @@ impl LimitOptions {
         Self {
             limit,
             descending: Some(descending),
+            nulls_first: false,
         }
     }
 

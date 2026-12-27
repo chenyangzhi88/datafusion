@@ -22,7 +22,8 @@ use crate::aggregates::topk::priority_map::PriorityMap;
 #[cfg(debug_assertions)]
 use crate::aggregates::topk_types_supported;
 use crate::aggregates::{
-    AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by, evaluate_many,
+    AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
+    evaluate_many,
 };
 use crate::metrics::BaselineMetrics;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
@@ -51,6 +52,11 @@ pub struct GroupedTopKAggregateStream {
     aggregate_arguments: Vec<Vec<Arc<dyn PhysicalExpr>>>,
     group_by: Arc<PhysicalGroupBy>,
     priority_map: PriorityMap,
+    // The priority map only compares non-null values. DISTINCT has one
+    // additional possible group, even when every input batch is all NULL.
+    distinct_null: bool,
+    nulls_first: bool,
+    limit: usize,
     observation_metrics: crate::sorts::observation::SortExecutionMetrics,
     // The heap is not a temporary TABLE. Retain the original observer until
     // the actual heap/input buffers have dropped, including early abandon.
@@ -86,7 +92,9 @@ impl GroupedTopKAggregateStream {
                 .limit_options()
                 .and_then(|config| config.descending)
                 .ok_or_else(|| {
-                    internal_datafusion_err!("Ordering direction required for DISTINCT with limit")
+                    internal_datafusion_err!(
+                        "Ordering direction required for DISTINCT with limit"
+                    )
                 })?;
             (kt.clone(), desc)
         };
@@ -105,8 +113,10 @@ impl GroupedTopKAggregateStream {
         // Note: Null values in aggregate columns are filtered by the aggregation layer
         // before reaching the heap, so the heap implementations don't need explicit null handling.
         let priority_map = PriorityMap::new(kt, vt, limit, desc)?;
-        let observation_metrics =
-            crate::sorts::observation::SortExecutionMetrics::new(&aggr.metrics, partition);
+        let observation_metrics = crate::sorts::observation::SortExecutionMetrics::new(
+            &aggr.metrics,
+            partition,
+        );
         let observation = crate::sorts::observation::execution_guard(
             context,
             &aggr.input,
@@ -125,6 +135,9 @@ impl GroupedTopKAggregateStream {
             aggregate_arguments,
             group_by,
             priority_map,
+            distinct_null: false,
+            nulls_first: aggr.limit_options().is_some_and(|o| o.nulls_first),
+            limit,
             observation_metrics,
             _observation: observation,
         })
@@ -147,18 +160,52 @@ impl GroupedTopKAggregateStream {
 
         let has_nulls = vals.null_count() > 0;
         for row_idx in 0..len {
-            if has_nulls && vals.is_null(row_idx) {
-                continue;
+            let is_null = has_nulls && vals.is_null(row_idx);
+            if is_null {
+                if self.aggregate_arguments.is_empty() {
+                    self.distinct_null = true;
+                } else {
+                    continue;
+                }
             }
             if self.observation_metrics.starts.value() == 0 {
                 self.observation_metrics.starts.add(1);
             }
             self.observation_metrics.record_input_rows(1);
+            if is_null {
+                continue;
+            }
             self.priority_map.insert(row_idx)?;
         }
         Ok(())
     }
 }
+
+// The heap drains in requested order. A leading NULL displaces the
+// worst non-null key. A trailing NULL only fills an unused position.
+fn include_null(keys: &ArrayRef, limit: usize, first: bool) -> Result<ArrayRef> {
+    if limit == 0 || (!first && keys.len() >= limit) {
+        return Ok(Arc::clone(keys));
+    }
+    let null = arrow::array::new_null_array(keys.data_type(), 1);
+    if keys.is_empty() {
+        return Ok(null);
+    }
+    let prefix = keys.slice(0, keys.len().min(limit - 1));
+    let parts = if first {
+        [&null, &prefix]
+    } else {
+        [&prefix, &null]
+    };
+    Ok(arrow::compute::concat(&[
+        parts[0].as_ref(),
+        parts[1].as_ref(),
+    ])?)
+}
+
+#[cfg(test)]
+#[path = "tests/topk_stream.rs"]
+mod tests;
 
 impl Stream for GroupedTopKAggregateStream {
     type Item = Result<RecordBatch>;
@@ -210,7 +257,7 @@ impl Stream for GroupedTopKAggregateStream {
                 }
                 // inner is done, emit all rows and switch to producing output
                 None => {
-                    if self.priority_map.is_empty() {
+                    if self.priority_map.is_empty() && !self.distinct_null {
                         trace!("partition {} emit None", self.partition);
                         return Poll::Ready(None);
                     }
@@ -223,6 +270,10 @@ impl Stream for GroupedTopKAggregateStream {
                                 return Poll::Ready(Some(Err(error)));
                             }
                         };
+                        if std::mem::take(&mut self.distinct_null) {
+                            cols[0] =
+                                include_null(&cols[0], self.limit, self.nulls_first)?;
+                        }
                         // This heap's actual ordered drain, not an SQL row
                         // consumption count or a synthetic group/table setup.
                         self.observation_metrics.successful_rows.add(cols[0].len());
