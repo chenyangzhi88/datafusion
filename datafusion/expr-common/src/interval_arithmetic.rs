@@ -956,8 +956,7 @@ impl Interval {
                 ) => {
                     let lower_bits = map_floating_point_order!(lower.to_bits(), u64);
                     let upper_bits = map_floating_point_order!(upper.to_bits(), u64);
-                    let count = upper_bits - lower_bits;
-                    (count != u64::MAX).then_some(count)
+                    Some(upper_bits - lower_bits)
                 }
                 _ => None,
             }
@@ -965,7 +964,9 @@ impl Interval {
             // Cardinality calculations are not implemented for this data type yet:
             None
         }
-        .and_then(|result| result.checked_add(1))
+        // Inclusive endpoints can span 2^64 values even though their
+        // distance fits in a u64. Report an unknown cardinality on overflow.
+        .and_then(|distance| distance.checked_add(1))
     }
 
     /// Reflects an [`Interval`] around the point zero.

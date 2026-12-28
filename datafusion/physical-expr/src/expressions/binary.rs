@@ -102,6 +102,51 @@ impl BinaryExpr {
         }
     }
 
+    /// Evaluate a bound operation with the same Arrow Datum kernel for
+    /// scalar, mixed and array inputs. None denotes a different evaluation
+    /// strategy (for example short-circuit logic or a bitwise operator).
+    #[inline]
+    pub fn apply_datum(
+        op: Operator,
+        lhs: &ColumnarValue,
+        rhs: &ColumnarValue,
+        fail_on_overflow: bool,
+    ) -> Option<Result<ColumnarValue>> {
+        use arrow::compute::kernels::numeric::*;
+        let result = match op {
+            Operator::Plus if fail_on_overflow => apply(lhs, rhs, add),
+            Operator::Plus => apply(lhs, rhs, add_wrapping),
+            // Special case: Date - Date returns Int64 (days difference)
+            // This aligns with PostgreSQL, DuckDB, and MySQL behavior
+            Operator::Minus if is_date_minus_date(&lhs.data_type(), &rhs.data_type()) => {
+                apply_date_subtraction(lhs, rhs)
+            }
+            Operator::Minus if fail_on_overflow => apply(lhs, rhs, sub),
+            Operator::Minus => apply(lhs, rhs, sub_wrapping),
+            Operator::Multiply if fail_on_overflow => apply(lhs, rhs, mul),
+            Operator::Multiply => apply(lhs, rhs, mul_wrapping),
+            Operator::Divide => apply(lhs, rhs, div),
+            Operator::Modulo => apply(lhs, rhs, rem),
+
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::Gt
+            | Operator::LtEq
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::LikeMatch
+            | Operator::ILikeMatch
+            | Operator::NotLikeMatch
+            | Operator::NotILikeMatch => {
+                apply_cmp(op, lhs, rhs)
+            }
+            _ => return None,
+        };
+        Some(result)
+    }
+
     /// Get the left side of the binary expression
     pub fn left(&self) -> &Arc<dyn PhysicalExpr> {
         &self.left
@@ -277,7 +322,6 @@ impl PhysicalExpr for BinaryExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        use arrow::compute::kernels::numeric::*;
 
         // Evaluate left-hand side expression.
         let lhs = self.left.evaluate(batch)?;
@@ -343,36 +387,8 @@ impl PhysicalExpr for BinaryExpr {
         let schema = batch.schema();
         let input_schema = schema.as_ref();
 
-        match self.op {
-            Operator::Plus if self.fail_on_overflow => return apply(&lhs, &rhs, add),
-            Operator::Plus => return apply(&lhs, &rhs, add_wrapping),
-            // Special case: Date - Date returns Int64 (days difference)
-            // This aligns with PostgreSQL, DuckDB, and MySQL behavior
-            Operator::Minus if is_date_minus_date(&left_data_type, &right_data_type) => {
-                return apply_date_subtraction(&lhs, &rhs);
-            }
-            Operator::Minus if self.fail_on_overflow => return apply(&lhs, &rhs, sub),
-            Operator::Minus => return apply(&lhs, &rhs, sub_wrapping),
-            Operator::Multiply if self.fail_on_overflow => return apply(&lhs, &rhs, mul),
-            Operator::Multiply => return apply(&lhs, &rhs, mul_wrapping),
-            Operator::Divide => return apply(&lhs, &rhs, div),
-            Operator::Modulo => return apply(&lhs, &rhs, rem),
-
-            Operator::Eq
-            | Operator::NotEq
-            | Operator::Lt
-            | Operator::Gt
-            | Operator::LtEq
-            | Operator::GtEq
-            | Operator::IsDistinctFrom
-            | Operator::IsNotDistinctFrom
-            | Operator::LikeMatch
-            | Operator::ILikeMatch
-            | Operator::NotLikeMatch
-            | Operator::NotILikeMatch => {
-                return apply_cmp(self.op, &lhs, &rhs);
-            }
-            _ => {}
+        if let Some(result) = Self::apply_datum(self.op, &lhs, &rhs, self.fail_on_overflow) {
+            return result;
         }
 
         let result_type = self.data_type(input_schema)?;

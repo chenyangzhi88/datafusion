@@ -1288,7 +1288,11 @@ impl protobuf::PhysicalPlanNode {
         let agg = if let Some(limit_proto) = &hash_agg.limit {
             let limit = limit_proto.limit as usize;
             let limit_options = match limit_proto.descending {
-                Some(descending) => LimitOptions::new_with_order(limit, descending),
+                Some(descending) => LimitOptions {
+                    limit,
+                    descending: Some(descending),
+                    nulls_first: limit_proto.nulls_first,
+                },
                 None => LimitOptions::new(limit),
             };
             agg.with_limit_options(Some(limit_options))
@@ -2773,6 +2777,7 @@ impl protobuf::PhysicalPlanNode {
         let limit = exec.limit_options().map(|config| protobuf::AggLimit {
             limit: config.limit() as u64,
             descending: config.descending(),
+            nulls_first: config.nulls_first,
         });
 
         Ok(protobuf::PhysicalPlanNode {

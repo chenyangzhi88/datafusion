@@ -12,6 +12,9 @@ impl serde::Serialize for AggLimit {
         if self.descending.is_some() {
             len += 1;
         }
+        if self.nulls_first {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.AggLimit", len)?;
         if self.limit != 0 {
             #[allow(clippy::needless_borrow)]
@@ -20,6 +23,9 @@ impl serde::Serialize for AggLimit {
         }
         if let Some(v) = self.descending.as_ref() {
             struct_ser.serialize_field("descending", v)?;
+        }
+        if self.nulls_first {
+            struct_ser.serialize_field("nullsFirst", &self.nulls_first)?;
         }
         struct_ser.end()
     }
@@ -33,12 +39,15 @@ impl<'de> serde::Deserialize<'de> for AggLimit {
         const FIELDS: &[&str] = &[
             "limit",
             "descending",
+            "nulls_first",
+            "nullsFirst",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Limit,
             Descending,
+            NullsFirst,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -61,6 +70,7 @@ impl<'de> serde::Deserialize<'de> for AggLimit {
                     {
                         match value {
                             "limit" => Ok(GeneratedField::Limit),
+                            "nullsFirst" | "nulls_first" => Ok(GeneratedField::NullsFirst),
                             "descending" => Ok(GeneratedField::Descending),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
@@ -82,6 +92,7 @@ impl<'de> serde::Deserialize<'de> for AggLimit {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut limit__ = None;
+                let mut nulls_first__ = None;
                 let mut descending__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -92,6 +103,12 @@ impl<'de> serde::Deserialize<'de> for AggLimit {
                             limit__ = 
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
+                        }
+                        GeneratedField::NullsFirst => {
+                            if nulls_first__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nullsFirst"));
+                            }
+                            nulls_first__ = Some(map_.next_value()?);
                         }
                         GeneratedField::Descending => {
                             if descending__.is_some() {
@@ -104,6 +121,7 @@ impl<'de> serde::Deserialize<'de> for AggLimit {
                 Ok(AggLimit {
                     limit: limit__.unwrap_or_default(),
                     descending: descending__,
+                    nulls_first: nulls_first__.unwrap_or_default(),
                 })
             }
         }
